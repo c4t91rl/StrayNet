@@ -5,11 +5,7 @@ import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.AdvertiseCallback
-import android.bluetooth.le.AdvertiseData
-import android.bluetooth.le.AdvertiseSettings
 import android.bluetooth.le.ScanCallback
-import android.bluetooth.le.ScanResult
-import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
@@ -31,33 +27,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.example.straynet.ble.BleAdvertiser
+import com.example.straynet.ble.BleScanner
+import com.example.straynet.model.BlePacket
 import com.example.straynet.ui.theme.StrayNetTheme
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-
-data class BlePacket(
-    val address: String,
-    val message: String,
-    val rssi: Int,
-    val timestamp: String
-)
-
-// Ensures the string never exceeds the 24-byte UTF-8 BLE payload limit
-fun trimToMaxUtf8Bytes(text: String, maxBytes: Int = 24): String {
-    var current = text
-    while (current.toByteArray(Charsets.UTF_8).size > maxBytes && current.isNotEmpty()) {
-        current = current.dropLast(1)
-        if (current.isNotEmpty() && current.last().isHighSurrogate()) {
-            current = current.dropLast(1)
-        }
-    }
-    return current
-}
+import com.example.straynet.util.BleUtils
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 
 class MainActivity : ComponentActivity() {
-
-    private val manufacturerId = 0xFFFF // Matches C code Company ID 0xFFFF
 
     private val bluetoothAdapter: BluetoothAdapter? by lazy {
         val bluetoothManager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
@@ -72,7 +50,7 @@ class MainActivity : ComponentActivity() {
             StrayNetTheme {
                 BleTransceiverScreen(
                     bluetoothAdapter = bluetoothAdapter,
-                    manufacturerId = manufacturerId
+                    manufacturerId = BleUtils.DEFAULT_MANUFACTURER_ID
                 )
             }
         }
@@ -90,6 +68,7 @@ fun BleTransceiverScreen(
 
     // Scanner state
     var isScanning by remember { mutableStateOf(false) }
+    var currentScanCallback by remember { mutableStateOf<ScanCallback?>(null) }
     val receivedMessages = remember { mutableStateListOf<BlePacket>() }
 
     // Advertiser (Sender) state
@@ -100,127 +79,84 @@ fun BleTransceiverScreen(
     // Pending action to run after permissions are granted
     var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
 
-    // --- SCANNER CALLBACK ---
-    val scanCallback = remember {
-        object : ScanCallback() {
-            override fun onScanResult(callbackType: Int, result: ScanResult) {
-                super.onScanResult(callbackType, result)
-                val scanRecord = result.scanRecord ?: return
-
-                val data = scanRecord.getManufacturerSpecificData(manufacturerId)
-                if (data != null && data.isNotEmpty()) {
-                    val message = String(data, Charsets.UTF_8)
-                    val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
-
-                    val packet = BlePacket(
-                        address = result.device.address,
-                        message = message,
-                        rssi = result.rssi,
-                        timestamp = time
-                    )
-
-                    receivedMessages.add(0, packet)
-                    if (receivedMessages.size > 100) {
-                        receivedMessages.removeAt(receivedMessages.lastIndex)
-                    }
-                }
-            }
-
-            override fun onScanFailed(errorCode: Int) {
-                super.onScanFailed(errorCode)
-                Toast.makeText(context, "Scan failed with error: $errorCode", Toast.LENGTH_SHORT).show()
-                isScanning = false
-            }
+    // --- PERIODIC CLEANUP OF EXPIRED MESSAGES (>30 seconds) ---
+    LaunchedEffect(Unit) {
+        while (isActive) {
+            delay(1000L)
+            val currentTime = System.currentTimeMillis()
+            receivedMessages.removeAll { currentTime - it.receivedTimeMillis >= BleUtils.MESSAGE_EXPIRATION_MS }
         }
     }
 
     // --- BLE SCAN FUNCTIONS ---
     @SuppressLint("MissingPermission")
     fun startBleScan() {
-        if (bluetoothAdapter == null || !bluetoothAdapter.isEnabled) {
-            Toast.makeText(context, "Please enable Bluetooth first", Toast.LENGTH_SHORT).show()
-            return
+        currentScanCallback?.let {
+            BleScanner.stopScan(bluetoothAdapter, it)
         }
 
-        val scanner = bluetoothAdapter.bluetoothLeScanner
-        if (scanner == null) {
-            Toast.makeText(context, "BLE Scanner not available", Toast.LENGTH_SHORT).show()
-            return
+        val callback = BleScanner.startScan(
+            bluetoothAdapter = bluetoothAdapter,
+            manufacturerId = manufacturerId,
+            onPacketReceived = { packet ->
+                // Deduplicate: If packet with same message exists, update in place; otherwise add to top
+                val existingIndex = receivedMessages.indexOfFirst { it.message == packet.message }
+                if (existingIndex >= 0) {
+                    receivedMessages[existingIndex] = packet
+                } else {
+                    receivedMessages.add(0, packet)
+                }
+            },
+            onError = { errorMsg ->
+                Toast.makeText(context, errorMsg, Toast.LENGTH_SHORT).show()
+                isScanning = false
+            }
+        )
+
+        if (callback != null) {
+            currentScanCallback = callback
+            isScanning = true
         }
-
-        val settings = ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-            .build()
-
-        scanner.startScan(null, settings, scanCallback)
-        isScanning = true
     }
 
     @SuppressLint("MissingPermission")
     fun stopBleScan() {
-        bluetoothAdapter?.bluetoothLeScanner?.stopScan(scanCallback)
+        BleScanner.stopScan(bluetoothAdapter, currentScanCallback)
+        currentScanCallback = null
         isScanning = false
     }
 
     // --- BLE ADVERTISE (SEND) FUNCTIONS ---
     @SuppressLint("MissingPermission")
     fun stopBleBroadcast() {
-        currentAdvertiseCallback?.let { callback ->
-            bluetoothAdapter?.bluetoothLeAdvertiser?.stopAdvertising(callback)
-        }
+        BleAdvertiser.stopMessage(bluetoothAdapter, currentAdvertiseCallback)
         currentAdvertiseCallback = null
         activeBroadcastMessage = null
     }
 
     @SuppressLint("MissingPermission")
     fun startBleBroadcast(message: String) {
-        if (bluetoothAdapter == null || !bluetoothAdapter.isEnabled) {
-            Toast.makeText(context, "Please enable Bluetooth first", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        val advertiser = bluetoothAdapter.bluetoothLeAdvertiser
-        if (advertiser == null) {
-            Toast.makeText(context, "BLE Advertising not supported on this device", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        // Stop previous broadcast if already sending
+        // Stop any existing broadcast before starting new one
         stopBleBroadcast()
 
-        // Matches C code: ~100ms interval, non-connectable (ADV_NONCONN_IND)
-        val settings = AdvertiseSettings.Builder()
-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
-            .setConnectable(false)
-            .setTimeout(0)
-            .build()
-
-        val payloadBytes = trimToMaxUtf8Bytes(message, 24).toByteArray(Charsets.UTF_8)
-
-        // Omit device name & TX power so full 24 bytes remain available for payload
-        val data = AdvertiseData.Builder()
-            .setIncludeDeviceName(false)
-            .setIncludeTxPowerLevel(false)
-            .addManufacturerData(manufacturerId, payloadBytes)
-            .build()
-
-        val newCallback = object : AdvertiseCallback() {
-            override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
-                super.onStartSuccess(settingsInEffect)
-                activeBroadcastMessage = message
-            }
-
-            override fun onStartFailure(errorCode: Int) {
-                super.onStartFailure(errorCode)
+        val callback = BleAdvertiser.sendMessage(
+            bluetoothAdapter = bluetoothAdapter,
+            message = message,
+            durationMs = BleUtils.DEFAULT_BROADCAST_DURATION_MS, // ~10 broadcasts over 1 second
+            manufacturerId = manufacturerId,
+            onStart = { msg ->
+                activeBroadcastMessage = msg
+            },
+            onComplete = {
                 activeBroadcastMessage = null
                 currentAdvertiseCallback = null
-                Toast.makeText(context, "Broadcast failed (error $errorCode)", Toast.LENGTH_SHORT).show()
+            },
+            onError = { errorMsg ->
+                Toast.makeText(context, errorMsg, Toast.LENGTH_SHORT).show()
             }
-        }
+        )
 
-        currentAdvertiseCallback = newCallback
-        advertiser.startAdvertising(settings, data, newCallback)
+        currentAdvertiseCallback = callback
     }
 
     // --- PERMISSIONS HANDLING ---
@@ -261,7 +197,7 @@ fun BleTransceiverScreen(
         }
     }
 
-    // Clean up both scanner and advertiser when leaving screen
+    // Clean up scanner and advertiser when leaving screen
     DisposableEffect(Unit) {
         onDispose {
             if (isScanning) stopBleScan()
@@ -300,7 +236,7 @@ fun BleTransceiverScreen(
             OutlinedTextField(
                 value = messageInput,
                 onValueChange = { newText ->
-                    messageInput = trimToMaxUtf8Bytes(newText, 24)
+                    messageInput = BleUtils.trimToMaxUtf8Bytes(newText, BleUtils.MAX_PAYLOAD_BYTES)
                 },
                 label = { Text("Enter message") },
                 placeholder = { Text("SOS: EMERGENCY") },
@@ -324,9 +260,9 @@ fun BleTransceiverScreen(
                             runWithPermissions { startBleBroadcast(trimmed) }
                         }
                     },
-                    enabled = messageInput.isNotBlank()
+                    enabled = messageInput.isNotBlank() && activeBroadcastMessage == null
                 ) {
-                    Text(if (activeBroadcastMessage == null) "Send" else "Update Message")
+                    Text(if (activeBroadcastMessage == null) "Send (1s)" else "Broadcasting...")
                 }
 
                 if (activeBroadcastMessage != null) {
@@ -336,7 +272,7 @@ fun BleTransceiverScreen(
                             contentColor = MaterialTheme.colorScheme.error
                         )
                     ) {
-                        Text("Stop Sending")
+                        Text("Stop")
                     }
                 }
             }
@@ -350,7 +286,7 @@ fun BleTransceiverScreen(
                     )
                 ) {
                     Text(
-                        text = "Broadcasting: \"$activeBroadcastMessage\"",
+                        text = "Broadcasting (~10x / 1s): \"$activeBroadcastMessage\"",
                         modifier = Modifier.padding(12.dp),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSecondaryContainer
@@ -389,7 +325,7 @@ fun BleTransceiverScreen(
             Spacer(modifier = Modifier.height(8.dp))
 
             Text(
-                text = if (isScanning) "Scanning for broadcasts (ID: 0xFFFF)..." else "Scanner idle",
+                text = if (isScanning) "Scanning for broadcasts (Auto-clears after 30s)..." else "Scanner idle",
                 style = MaterialTheme.typography.bodyMedium
             )
 
@@ -399,7 +335,7 @@ fun BleTransceiverScreen(
                 modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(receivedMessages) { packet ->
+                items(receivedMessages, key = { it.message }) { packet ->
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         colors = CardDefaults.cardColors(
@@ -407,11 +343,29 @@ fun BleTransceiverScreen(
                         )
                     ) {
                         Column(modifier = Modifier.padding(12.dp)) {
-                            Text(
-                                text = packet.message,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.primary
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = packet.message,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.weight(1f)
+                                )
+
+                                OutlinedButton(
+                                    onClick = {
+                                        messageInput = packet.message
+                                        runWithPermissions { startBleBroadcast(packet.message) }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                ) {
+                                    Text("Forward")
+                                }
+                            }
+
                             Spacer(modifier = Modifier.height(4.dp))
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
