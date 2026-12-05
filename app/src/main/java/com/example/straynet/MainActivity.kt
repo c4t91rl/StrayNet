@@ -1,393 +1,249 @@
 package com.example.straynet
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
-import android.bluetooth.le.AdvertiseCallback
-import android.bluetooth.le.ScanCallback
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.view.KeyEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.unit.dp
+import androidx.compose.runtime.LaunchedEffect
 import androidx.core.content.ContextCompat
-import com.example.straynet.ble.BleAdvertiser
-import com.example.straynet.ble.BleScanner
-import com.example.straynet.model.BlePacket
+import com.example.straynet.accessibility.HapticFeedback
+import com.example.straynet.accessibility.TtsManager
+import com.example.straynet.accessibility.VolumeKeyHandler
+import com.example.straynet.ble.BleMeshService
+import com.example.straynet.ble.StrayBleAdvertiser
+import com.example.straynet.crypto.StrayCrypto
+import com.example.straynet.data.StrayRepository
+import com.example.straynet.mesh.FragmentCarousel
+import com.example.straynet.model.Frame22B
+import com.example.straynet.model.PacketMode
+import com.example.straynet.model.StatusCode
+import com.example.straynet.ui.MainNavigationScreen
 import com.example.straynet.ui.theme.StrayNetTheme
-import com.example.straynet.util.BleUtils
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.collectLatest
 
 class MainActivity : ComponentActivity() {
 
+    private lateinit var repository: StrayRepository
+    private lateinit var ttsManager: TtsManager
+    private lateinit var volumeKeyHandler: VolumeKeyHandler
+
     private val bluetoothAdapter: BluetoothAdapter? by lazy {
-        val bluetoothManager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        bluetoothManager.adapter
+        val manager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+        manager.adapter
+    }
+
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { permissions ->
+        val granted = permissions.values.all { it }
+        if (granted) {
+            BleMeshService.startService(applicationContext)
+        } else {
+            Toast.makeText(this, "Wymagane uprawnienia Bluetooth i mikrofonu dla StrayNet Mesh", Toast.LENGTH_SHORT).show()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
+        repository = StrayRepository(applicationContext)
+        ttsManager = TtsManager(applicationContext)
+
+        // Initialize Volume Key Handler for Accessibility / Zero-Sight
+        volumeKeyHandler = VolumeKeyHandler(
+            onTripleVolDown = {
+                HapticFeedback.vibrateTwoShort(this)
+                sendStatusBroadcast(StatusCode.BEZPIECZNY, false)
+                Toast.makeText(this, "TRYB BEZWZROKOWY: Wysłano status JESTEM BEZPIECZNY", Toast.LENGTH_SHORT).show()
+            },
+            onLongVolDown = {
+                HapticFeedback.vibrateMorseSos(this)
+                sendStatusBroadcast(StatusCode.SOS_UWIEZIONY, true)
+                Toast.makeText(this, "TRYB BEZWZROKOWY: Wysłano CRITICAL SOS!", Toast.LENGTH_SHORT).show()
+            }
+        )
+
+        requestRequiredPermissions()
+
         setContent {
             StrayNetTheme {
-                BleTransceiverScreen(
-                    bluetoothAdapter = bluetoothAdapter,
-                    manufacturerId = BleUtils.DEFAULT_MANUFACTURER_ID
+                // TTS Alert Listener
+                LaunchedEffect(Unit) {
+                    repository.ttsAlertFlow.collectLatest { alertText ->
+                        if (repository.prefs.ttsEnabled) {
+                            ttsManager.speak(alertText)
+                        }
+                    }
+                }
+
+                MainNavigationScreen(
+                    repository = repository,
+                    onSendStatus = { status, critSos ->
+                        sendStatusBroadcast(status, critSos)
+                    },
+                    onSendTextMessage = { text ->
+                        sendTextMessageCarousel(text)
+                    },
+                    onSendPairHello = { familyKeyHex, targetSigner1 ->
+                        sendPairHello(familyKeyHex, targetSigner1)
+                    }
                 )
             }
         }
     }
-}
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun BleTransceiverScreen(
-    bluetoothAdapter: BluetoothAdapter?,
-    manufacturerId: Int
-) {
-    val context = LocalContext.current
-    val focusManager = LocalFocusManager.current
-
-    // Scanner state
-    var isScanning by remember { mutableStateOf(false) }
-    var currentScanCallback by remember { mutableStateOf<ScanCallback?>(null) }
-    val receivedMessages = remember { mutableStateListOf<BlePacket>() }
-
-    // Advertiser (Sender) state
-    var messageInput by remember { mutableStateOf("") }
-    var activeBroadcastMessage by remember { mutableStateOf<String?>(null) }
-    var currentAdvertiseCallback by remember { mutableStateOf<AdvertiseCallback?>(null) }
-
-    // Pending action to run after permissions are granted
-    var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
-
-    // --- PERIODIC CLEANUP OF EXPIRED MESSAGES (>30 seconds) ---
-    LaunchedEffect(Unit) {
-        while (isActive) {
-            delay(1000L)
-            val currentTime = System.currentTimeMillis()
-            receivedMessages.removeAll { currentTime - it.receivedTimeMillis >= BleUtils.MESSAGE_EXPIRATION_MS }
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (volumeKeyHandler.onKeyDown(keyCode, event)) {
+            return true
         }
+        return super.onKeyDown(keyCode, event)
     }
 
-    // --- BLE SCAN FUNCTIONS ---
-    @SuppressLint("MissingPermission")
-    fun startBleScan() {
-        currentScanCallback?.let {
-            BleScanner.stopScan(bluetoothAdapter, it)
+    private fun sendStatusBroadcast(statusCode: StatusCode, critSos: Boolean) {
+        val members = repository.familyMembers.value
+        val mySigner1 = repository.prefs.mySignerId
+        val msgSeq = repository.getNextMsgSeq()
+        val currentT = StrayCrypto.getCurrentT()
+
+        val locBytes = if (repository.prefs.optionalGpsEnabled) {
+            Frame22B.createLocationBytesForGps(0, 0)
+        } else {
+            Frame22B.createLocationBytesForAnchor(repository.prefs.currentAnchorHash)
         }
 
-        val callback = BleScanner.startScan(
-            bluetoothAdapter = bluetoothAdapter,
-            manufacturerId = manufacturerId,
-            onPacketReceived = { packet ->
-                // Deduplicate: If packet with same message exists, update in place; otherwise add to top
-                val existingIndex = receivedMessages.indexOfFirst { it.message == packet.message }
-                if (existingIndex >= 0) {
-                    receivedMessages[existingIndex] = packet
-                } else {
-                    receivedMessages.add(0, packet)
+        val mode = if (repository.prefs.optionalGpsEnabled) PacketMode.STATUS_GPS else PacketMode.STATUS_ZERO_GPS
+
+        for (member in members) {
+            val kAuth = StrayCrypto.deriveKAuth(member.familyKeyHex)
+            val authTag = StrayCrypto.computeAuthTag(kAuth, currentT, statusCode.code, msgSeq, locBytes)
+
+            val frame = Frame22B(
+                packetMode = mode,
+                critSos = critSos,
+                isMoving = false,
+                hopCount = 0,
+                statusCode = statusCode,
+                batteryNibble = 15,
+                signer1 = mySigner1,
+                msgSeq = msgSeq,
+                ttl = 60,
+                locationBytes = locBytes,
+                authTag = authTag
+            )
+
+            StrayBleAdvertiser.advertiseFrame(
+                bluetoothAdapter = bluetoothAdapter,
+                frame = frame,
+                durationMs = 1200L,
+                onStart = {
+                    repository.markMemberSent(member.signer1)
                 }
-            },
-            onError = { errorMsg ->
-                Toast.makeText(context, errorMsg, Toast.LENGTH_SHORT).show()
-                isScanning = false
-            }
+            )
+        }
+        Toast.makeText(this, "Wysłano status: ${statusCode.labelPl}", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun sendTextMessageCarousel(text: String) {
+        val members = repository.familyMembers.value
+        val mySigner1 = repository.prefs.mySignerId
+        val msgSeq = repository.getNextMsgSeq()
+
+        if (members.isEmpty()) {
+            Toast.makeText(this, "Dodaj przynajmniej jedną osobę do rodziny, aby wysłać wiadomość", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        for (member in members) {
+            val kAuth = StrayCrypto.deriveKAuth(member.familyKeyHex)
+            val kEnc = StrayCrypto.deriveKEnc(member.familyKeyHex)
+
+            val chunked = FragmentCarousel.encodeTextMessage(
+                text = text,
+                signer1 = mySigner1,
+                msgSeq = msgSeq,
+                kAuth = kAuth,
+                kEnc = kEnc
+            )
+
+            StrayBleAdvertiser.advertiseFragmentCarousel(
+                bluetoothAdapter = bluetoothAdapter,
+                frames = chunked.frames,
+                totalDurationMs = 12000L
+            )
+        }
+        repository.markAllMembersSent()
+        Toast.makeText(this, "Wysłano wiadomość tekstową w Karuzeli 22B!", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun sendPairHello(familyKeyHex: String, targetSigner1: Int) {
+        val mySigner1 = repository.prefs.mySignerId
+        val msgSeq = repository.getNextMsgSeq()
+        val kAuth = StrayCrypto.deriveKAuth(familyKeyHex)
+        val currentT = StrayCrypto.getCurrentT()
+
+        val authTag = StrayCrypto.computeAuthTag(kAuth, currentT, StatusCode.PAIR_HELLO.code, msgSeq, ByteArray(4))
+
+        val frame = Frame22B(
+            packetMode = PacketMode.STATUS_ZERO_GPS,
+            critSos = false,
+            isMoving = false,
+            hopCount = 0,
+            statusCode = StatusCode.PAIR_HELLO,
+            batteryNibble = 15,
+            signer1 = mySigner1,
+            msgSeq = msgSeq,
+            ttl = 60,
+            authTag = authTag
         )
 
-        if (callback != null) {
-            currentScanCallback = callback
-            isScanning = true
-        }
-    }
-
-    @SuppressLint("MissingPermission")
-    fun stopBleScan() {
-        BleScanner.stopScan(bluetoothAdapter, currentScanCallback)
-        currentScanCallback = null
-        isScanning = false
-    }
-
-    // --- BLE ADVERTISE (SEND) FUNCTIONS ---
-    @SuppressLint("MissingPermission")
-    fun stopBleBroadcast() {
-        BleAdvertiser.stopMessage(bluetoothAdapter, currentAdvertiseCallback)
-        currentAdvertiseCallback = null
-        activeBroadcastMessage = null
-    }
-
-    @SuppressLint("MissingPermission")
-    fun startBleBroadcast(message: String) {
-        // Stop any existing broadcast before starting new one
-        stopBleBroadcast()
-
-        val callback = BleAdvertiser.sendMessage(
+        StrayBleAdvertiser.advertiseFrame(
             bluetoothAdapter = bluetoothAdapter,
-            message = message,
-            durationMs = BleUtils.DEFAULT_BROADCAST_DURATION_MS, // ~10 broadcasts over 1 second
-            manufacturerId = manufacturerId,
-            onStart = { msg ->
-                activeBroadcastMessage = msg
-            },
-            onComplete = {
-                activeBroadcastMessage = null
-                currentAdvertiseCallback = null
-            },
-            onError = { errorMsg ->
-                Toast.makeText(context, errorMsg, Toast.LENGTH_SHORT).show()
-            }
+            frame = frame,
+            durationMs = 2000L
+        )
+    }
+
+    private fun requestRequiredPermissions() {
+        val permissions = mutableListOf(
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.CAMERA,
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
         )
 
-        currentAdvertiseCallback = callback
-    }
-
-    // --- PERMISSIONS HANDLING ---
-    val permissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { permissions ->
-        val allGranted = permissions.values.all { it }
-        if (allGranted) {
-            pendingAction?.invoke()
-        } else {
-            Toast.makeText(context, "Bluetooth permissions are required", Toast.LENGTH_SHORT).show()
-        }
-        pendingAction = null
-    }
-
-    fun runWithPermissions(action: () -> Unit) {
-        val requiredPermissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            arrayOf(
-                Manifest.permission.BLUETOOTH_SCAN,
-                Manifest.permission.BLUETOOTH_ADVERTISE,
-                Manifest.permission.BLUETOOTH_CONNECT
-            )
-        } else {
-            arrayOf(
-                Manifest.permission.ACCESS_FINE_LOCATION
-            )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            permissions.add(Manifest.permission.BLUETOOTH_SCAN)
+            permissions.add(Manifest.permission.BLUETOOTH_ADVERTISE)
+            permissions.add(Manifest.permission.BLUETOOTH_CONNECT)
         }
 
-        val missing = requiredPermissions.filter {
-            ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        val missing = permissions.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
 
         if (missing.isEmpty()) {
-            action()
+            BleMeshService.startService(applicationContext)
         } else {
-            pendingAction = action
-            permissionLauncher.launch(requiredPermissions)
+            permissionLauncher.launch(missing.toTypedArray())
         }
     }
 
-    // Clean up scanner and advertiser when leaving screen
-    DisposableEffect(Unit) {
-        onDispose {
-            if (isScanning) stopBleScan()
-            if (currentAdvertiseCallback != null) stopBleBroadcast()
-        }
-    }
-
-    // --- UI ---
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("StrayNet BLE Transceiver") },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                    titleContentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                )
-            )
-        }
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .padding(16.dp)
-        ) {
-            // ================= SENDER SECTION =================
-            Text(
-                text = "Send Broadcast Message",
-                style = MaterialTheme.typography.titleMedium
-            )
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            val byteCount = messageInput.toByteArray(Charsets.UTF_8).size
-
-            OutlinedTextField(
-                value = messageInput,
-                onValueChange = { newText ->
-                    messageInput = BleUtils.trimToMaxUtf8Bytes(newText, BleUtils.MAX_PAYLOAD_BYTES)
-                },
-                label = { Text("Enter message") },
-                placeholder = { Text("SOS: EMERGENCY") },
-                supportingText = { Text("$byteCount / 24 bytes") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Button(
-                    onClick = {
-                        focusManager.clearFocus()
-                        val trimmed = messageInput.trim()
-                        if (trimmed.isNotEmpty()) {
-                            runWithPermissions { startBleBroadcast(trimmed) }
-                        }
-                    },
-                    enabled = messageInput.isNotBlank() && activeBroadcastMessage == null
-                ) {
-                    Text(if (activeBroadcastMessage == null) "Send (1s)" else "Broadcasting...")
-                }
-
-                if (activeBroadcastMessage != null) {
-                    OutlinedButton(
-                        onClick = { stopBleBroadcast() },
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            contentColor = MaterialTheme.colorScheme.error
-                        )
-                    ) {
-                        Text("Stop")
-                    }
-                }
-            }
-
-            if (activeBroadcastMessage != null) {
-                Spacer(modifier = Modifier.height(8.dp))
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.secondaryContainer
-                    )
-                ) {
-                    Text(
-                        text = "Broadcasting (~10x / 1s): \"$activeBroadcastMessage\"",
-                        modifier = Modifier.padding(12.dp),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-            HorizontalDivider()
-            Spacer(modifier = Modifier.height(16.dp))
-
-            // ================= RECEIVER SECTION =================
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Button(
-                    onClick = {
-                        if (isScanning) stopBleScan() else runWithPermissions { startBleScan() }
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (isScanning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
-                    )
-                ) {
-                    Text(if (isScanning) "Stop Listening" else "Start Listening")
-                }
-
-                if (receivedMessages.isNotEmpty()) {
-                    TextButton(onClick = { receivedMessages.clear() }) {
-                        Text("Clear")
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            Text(
-                text = if (isScanning) "Scanning for broadcasts (Auto-clears after 30s)..." else "Scanner idle",
-                style = MaterialTheme.typography.bodyMedium
-            )
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                items(receivedMessages, key = { it.message }) { packet ->
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceVariant
-                        )
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = packet.message,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.weight(1f)
-                                )
-
-                                OutlinedButton(
-                                    onClick = {
-                                        messageInput = packet.message
-                                        runWithPermissions { startBleBroadcast(packet.message) }
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                                ) {
-                                    Text("Forward")
-                                }
-                            }
-
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = "From: ${packet.address}",
-                                    style = MaterialTheme.typography.bodySmall
-                                )
-                                Text(
-                                    text = "${packet.rssi} dBm",
-                                    style = MaterialTheme.typography.bodySmall
-                                )
-                            }
-                            Text(
-                                text = "Time: ${packet.timestamp}",
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        }
-                    }
-                }
-            }
-        }
+    override fun onDestroy() {
+        ttsManager.shutdown()
+        super.onDestroy()
     }
 }
