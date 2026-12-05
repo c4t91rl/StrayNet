@@ -1,0 +1,222 @@
+```markdown
+# MASTER CONTEXT & ARCHITECTURAL SPECIFICATION: StrayNet (BHL 2026)
+
+> **INSTRUKCJA DLA AGENTA KODUJĄCEGO:** Poniższy dokument stanowi jedyne i ostateczne źródło prawdy (Single Source of Truth) dla projektu **StrayNet**. Implementuj wszystkie moduły, struktury bajtowe, algorytmy kryptograficzne, przepływy UI oraz tryby awaryjne w 100% zgodnie z poniższą specyfikacją. Nie wprowadzaj nieuzgodnionych technologii (w szczególności: **NIE używaj BLE GATT** do przesyłania wiadomości ani **NIE implementuj nadawania Wi-Fi SSID** w aplikacji Android).
+
+---
+
+## 1. Metadane projektu i wymagania środowiskowe
+
+* **Nazwa aplikacji:** StrayNet
+* **Zespół:** M.E.O.W.
+* **Konkurs:** Best Hacking League (BHL) 2026 – Kategoria Software: *„Cyfrowa Tarcza: Systemy Odporne na Kryzys”*
+* **Platforma docelowa:** Android (Kotlin, Jetpack Compose, Material 3)
+* **Wersje SDK:** `minSdk = 26` (Android 8.0), `targetSdk = 35` (Android 15)
+* **Główny paradygmat:** **Zero-Internet, Zero-GPS by default** (architektura Offline-First / Delay-Tolerant Networking *Store-Carry-Forward*), z **opcjonalnym przełącznikiem GPS** w ustawieniach oraz **opcjonalnym mostem internetowym Zero-Knowledge** aktywującym się tylko wtedy, gdy urządzenie wykryje dostęp do sieci.
+
+### Czego NIE implementujemy w aplikacji Android (Świadome decyzje architektoniczne):
+1. **Brak BLE GATT (`BluetoothGatt`):** Połączenia 1-do-1 są stanowe, podatne na błędy `status=133` i nie działają w sieci wieloskokowej (mesh). Dłuższe wiadomości tekstowe przesyłamy wyłącznie bezpołączeniowo przez **Karuzelę Fragmentów 22B (BLE Advertising Chunking)**.
+2. **Brak nadawania Wi-Fi SSID (`LocalOnlyHotspot`):** Od Androida 8.0+ system narzuca losowe nazwy sieci bez uprawnień `root`, a skanowanie Wi-Fi podlega *Wi-Fi Scan Throttling*. Obsługa ramek `SN:<Base64>` przez Wi-Fi jest opisana wyłącznie w ekranie *Informacje / Perspektywy rozwoju* jako funkcja dla dedykowanych stacjonarnych węzłów sprzętowych **ESP32**.
+
+---
+
+## 2. Warstwy komunikacyjne (Multi-Transport Layer)
+
+System składa się z 4 współpracujących warstw transportowych operujących na **identycznej, 22-bajtowej ramce binarnej**:
+
+1. **Warstwa główna – BLE Advertising + Passive Scan (Bezparowaniowy Mesh):**
+   * Wykorzystuje `BluetoothLeAdvertiser` (BLE Legacy Advertising, limit 31 bajtów payloadu; 22 bajty ramki mieszczą się w polu `Manufacturer Specific Data` pod ID `0x534E` lub jako `Service Data`).
+   * Skanowanie odbywa się przez `BluetoothLeScanner` ze **sprzętowym filtrem `ScanFilter`** dopasowującym pierwsze 2 bajty nagłówka `0x534E` (nie wybudza głównego CPU dla obcych urządzeń Bluetooth).
+   * **Ochrona przed śledzeniem MAC:** Wykorzystanie rotacji adresów BLE Resolvable Private Address (RPA) zsynchronizowanej z 15-minutowym oknem czasowym `T`.
+2. **Warstwa wiadomości rozszerzonych – Karuzela Fragmentów 22B (Connectionless Chunking):**
+   * Dłuższe wiadomości tekstowe (do ok. 68 bajtów czystego tekstu UTF-8) są szyfrowane i dzielone na `1..8` fragmentów (każdy po 12 bajtów ładunku w standardowej 22-bajtowej ramce o trybie `Packet_Mode = 11`).
+   * Nadawca rozgłasza fragmenty w pętli (Round-Robin Advertising) ze zmianą ramki co `250–300 ms` przez `10–15 sekund`.
+   * Odbiorcy oraz węzły pośredniczące przechwytują fragmenty w dowolnej kolejności, przekazują je dalej przez mesh dokładnie tak samo jak zwykłe ramki i składają w całość po `(Signer_1, Msg_Seq)`.
+3. **Warstwa dalekiego zasięgu – Walkie-Talkie Acoustic Bridge (Modem FSK Audio):**
+   * Koduje 22-bajtową ramkę binarną w ~1,5-sekundowy sygnał dźwiękowy **AFSK/FSK** (preambuła synchronizacyjna + bity kodowane tonami `1200 Hz` dla `0` i `2200 Hz` dla `1`, `AudioTrack` PCM 16-bit mono, `44100 Hz`), odtwarzany przez głośnik telefonu bezpośrednio do mikrofonu zwykłej krótkofalówki PMR446.
+   * Tryb odbioru audio (uruchamiany na żądanie użytkownika, aby nie zużywać baterii w tle) nasłuchuje przez `AudioRecord`, wykrywa częstotliwości algorytmem **Goertzela**, weryfikuje `CRC8` i wstrzykuje odebraną ramkę do lokalnej sieci BLE mesh.
+4. **Warstwa oportunistyczna – Zero-Knowledge Internet Bridge (Opcjonalna):**
+   * Domyślnie wyłączona/niewymagana. Jeśli użytkownik ma włączony przełącznik mostu i telefon złapie połączenie z internetem (LTE/5G/Wi-Fi/Starlink), działa jako **Brama (Gateway Node)**: wysyła zebrane z BLE zaszyfrowane 22-bajtowe bloki na lekki serwer przekaźnikowy (REST/MQTT) i pobiera pakiety z innych regionów. Serwer nie posiada kluczy rodzinnych (Zero-Knowledge).
+
+---
+
+## 3. Specyfikacja protokołu binarnego (Stała ramka 22 bajty = 176 bitów)
+
+Wszystkie wielobajtowe liczby całkowite zapisywane są w porządku **Big-Endian**. Każda ramka ma długość dokładnie **22 bajtów** (indeksy `0..21`).
+
+### 3.1. Tryby ramki (`Packet_Mode` – 2 bity w bajcie `2`)
+* `0b00` (`0`): **Status rodzinny/obywatelski + `Anchor_Hash`** (Domyślny tryb Zero-GPS)
+* `0b01` (`1`): **Status rodzinny/obywatelski + Zaszyfrowane współrzędne GPS** (Gdy użytkownik włączy GPS w ustawieniach i dostępny jest fix)
+* `0b10` (`2`): **Oficjalny komunikat lub beacon służb kryzysowych (`OFFICIAL_CRYPTO`)**
+* `0b11` (`3`): **Fragment dłuższej wiadomości tekstowej (Karuzela Fragmentów 22B)**
+
+### 3.2. Mapa bajtów dla trybów `00`, `01` oraz `10` (Statusy, Beacony, ACK)
+
+| Offset | Rozmiar | Pole | Typ | Szczegółowa specyfikacja bitowa |
+| :--- | :--- | :--- | :--- | :--- |
+| `0..1` | 2 B | `Magic` | `uint16` | Stała wartość `0x534E` (ASCII: `'S'`, `'N'`). |
+| `2` | 1 B | `Flags` | `bitfield` | • Bity `7..6`: `Packet_Mode` (`00`, `01` lub `10`)<br>• Bit `5`: `CRIT_SOS` (`1` = alarm krytyczny / Duress PIN, przebija wyciszenie; `0` = normalny)<br>• Bit `4`: `IS_MOVING` (`1` = wykryto ruch z krokomierza/akcelerometru; `0` = bezruch)<br>• Bity `3..0`: `Hop_Count` (`0..15` – liczba wykonanych skoków radiowych) |
+| `3` | 1 B | `Status_Bat` | `bitfield` | • Bity `7..4`: `Status_Code` (`0x0..0xF` – tabela w sekcji 3.4)<br>• Bity `3..0`: `Battery_Nibble` (`0..15` – poziom baterii skwantowany co ~6,7%, np. `pct = (nibble * 100) / 15`) |
+| `4..5` | 2 B | `Signer_1` | `uint16` | Pierwsze 2 bajty `SHA-256(Device_UUID)` nadawcy (lub ID jednostki służb w trybie `10`). |
+| `6..7` | 2 B | `Msg_Seq` | `uint16` | Rosnący numer sekwencyjny pakietu nadawcy (dla statusu `0x7 ACK_ODEBRANO` przechowuje `Target_Msg_Seq` potwierdzanej wiadomości). |
+| `8` | 1 B | `TTL` | `uint8` | Pozostały czas życia pakietu w minutach (`0..255`, domyślnie np. `60` lub `120`). |
+| `9..12` | 4 B | `Location` | `byte[4]` | • **Tryb `00`:** `Anchor_Hash` (`uint32` – skrót ID miniętego węzła sztabowego, offline `Cell_ID` lub najsilniejszego `BSSID`; `0x00000000` jeśli brak).<br>• **Tryb `01`:** Zaszyfrowane współrzędne regionalne: `int16 deltaLat` (2 B) + `int16 deltaLon` (2 B) względem punktu odniesienia regionu (dokładność ~1,5 m na obszarze 100x100 km), zaszyfrowane kluczem $K_{\text{enc}}$.<br>• **Tryb `10`:** `Official_Anchor_Or_Incident_ID` (`uint32`). |
+| `13..20` | 8 B | `Auth_Tag` | `byte[8]` | • **Tryb `00` / `01` (Statusy):** `HMAC-SHA256(K_auth, T_bytes || Status_Code || Msg_Seq || Location)[0..8]`<br>• **Status `0x7` (`ACK_ODEBRANO`):** `HMAC-SHA256(K_auth, "ACK" || T_bytes || Target_Msg_Seq)[0..8]`<br>• **Tryb `10` (`OFFICIAL_CRYPTO`):** 64-bitowy podpis/tag weryfikowany kluczem publicznym służb (Ed25519 / TESLA). |
+| `21` | 1 B | `CRC8` | `uint8` | Suma kontrolna `CRC-8/MAXIM` (wielomian `0x31`, init `0x00`) obliczona dla bajtów `0..20`. |
+
+### 3.3. Mapa bajtów dla trybu `11` (Fragment dłuższej wiadomości tekstowej)
+
+| Offset | Rozmiar | Pole | Typ | Szczegółowa specyfikacja bitowa |
+| :--- | :--- | :--- | :--- | :--- |
+| `0..1` | 2 B | `Magic` | `uint16` | Stała wartość `0x534E`. |
+| `2` | 1 B | `Flags` | `bitfield` | • Bity `7..6`: `11` (`Packet_Mode = 3`)<br>• Bit `5`: `CRIT_SOS`<br>• Bit `4`: `0` (zarezerwowane)<br>• Bity `3..0`: `Hop_Count` (`0..15`) |
+| `3` | 1 B | `Frag_Info` | `bitfield` | • Bity `7..4`: `Frag_Index` (`0..7` – indeks bieżącego kawałka)<br>• Bity `3..0`: `Total_Frags` (`1..8` – całkowita liczba kawałków) |
+| `4..5` | 2 B | `Signer_1` | `uint16` | ID urządzenia nadawcy. |
+| `6..7` | 2 B | `Msg_Seq` | `uint16` | Wspólny numer sekwencyjny całej wiadomości tekstowej. |
+| `8` | 1 B | `TTL` | `uint8` | Pozostały czas życia w minutach (`0..255`). |
+| `9..20` | 12 B | `Payload` | `byte[12]` | Zaszyfrowany fragment tekstu UTF-8 (`ChaCha20` lub `AES-128-CTR` z `IV = Signer_1 || Msg_Seq || Frag_Index`). W ostatnim fragmencie (`Frag_Index == Total_Frags - 1`) bajty `17..20` (ostatnie 4 B) to skrót autentyczności całej wiadomości: `HMAC-SHA256(K_auth, T_bytes || Msg_Seq || Full_Ciphertext)[0..4]`. |
+| `21` | 1 B | `CRC8` | `uint8` | Suma kontrolna `CRC-8/MAXIM` dla bajtów `0..20`. |
+
+### 3.4. Słownik 16 kodów statusu (`Status_Code` – 4 bity `0x0..0xF`)
+
+| Kod | Nazwa stałej | Kategoria | Znaczenie i zachowanie w systemie |
+| :--- | :--- | :--- | :--- |
+| `0x0` | `BEZPIECZNY` | Człowiek | Standardowy puls przetrwania ("Jestem bezpieczny"). |
+| `0x1` | `SOS_UWIĘZIONY` | Człowiek | Krytyczny alarm (pod gruzami / uwięziony). Ustawia `CRIT_SOS=1`, odblokowuje Radar SAR. |
+| `0x2` | `SOS_RANNY` | Człowiek | Pilna potrzeba pomocy medycznej. Ustawia `CRIT_SOS=1`. |
+| `0x3` | `POTRZEBNA_WODA_JEDZENIE` | Człowiek | Brak wody pitnej lub żywności. |
+| `0x4` | `POTRZEBNE_LEKI` | Człowiek | Brak leków ratujących życie (np. insuliny). |
+| `0x5` | `EWAKUACJA_W_TOKU` | Człowiek | Użytkownik przemieszcza się do punktu zbiórki. |
+| `0x6` | `ZAGINIONY_SZUKAM` | Człowiek | Poszukiwanie członka rodziny w okolicy. |
+| `0x7` | `ACK_ODEBRANO` | System | Automatyczne potwierdzenie zwrotne (Reverse-ACK) wysłane po odebraniu statusu bliskiej osoby. |
+| `0x8` | `PUNKT_WODA` | Punkt / Zasób | Działające ujęcie wody pitnej / beczkowóz. |
+| `0x9` | `PUNKT_PRĄD_ŁADOWANIE` | Punkt / Zasób | Dostępny agregat prądotwórczy / punkt ładowania. |
+| `0xA` | `PUNKT_MEDYCZNY` | Punkt / Zasób | Punkt pierwszej pomocy / szpital polowy. |
+| `0xB` | `SCHRON_OTWARTY` | Punkt / Zasób | Bezpieczne schronienie / punkt zbiórki. |
+| `0xC` | `DROGA_ZABLOKOWANA` | Zagrożenie | Zawalenie, zalanie lub nieprzejezdna trasa. |
+| `0xD` | `STREFA_NIEBEZPIECZNA` | Zagrożenie | Pożar, wyciek gazu, skażenie, ostrzał. |
+| `0xE` | `OFFICIAL_ALERT` | Służby | Zweryfikowany rozkaz/alert sztabu kryzysowego (`OFFICIAL_CRYPTO`). |
+| `0xF` | `PAIR_HELLO` | System | Automatyczny pakiet powitalny wysyłany po zeskanowaniu kodu QR przez drugą osobę. |
+
+---
+
+## 4. Kryptografia, parowanie i bezpieczeństwo
+
+### 4.1. Generowanie i wyprowadzanie kluczy (Zero-PKI)
+1. Przy pierwszym uruchomieniu aplikacja generuje losowy `Device_UUID` (128 bitów) oraz oblicza własny 2-bajtowy identyfikator sprzętowy: `mySignerId = SHA-256(Device_UUID)[0..2]`.
+2. Dla każdej relacji rodzinnej generowany jest 128-bitowy klucz główny $K_{\text{rodzina}}$ (CSPRNG `SecureRandom` lub wyprowadzony z hasła rodzinnego przez `PBKDF2WithHmacSHA256`, 100 000 iteracji).
+3. Z klucza $K_{\text{rodzina}}$ wyprowadzane są dwa podklucze przez `HKDF-SHA256`:
+   * $K_{\text{auth}} = \text{HKDF}(K_{\text{rodzina}}, \text{"straynet-auth"}, 32)$ — do obliczania `Auth_Tag` (`HMAC-SHA256`).
+   * $K_{\text{enc}} = \text{HKDF}(K_{\text{rodzina}}, \text{"straynet-enc"}, 16)$ — do szyfrowania pola `Location` (tryb GPS `01`) oraz fragmentów tekstu (tryb `11`).
+
+### 4.2. Parowanie przez kod QR i natychmiastowa aktualizacja UI
+1. **Telefon A** wyświetla kod QR zakodowany jako URI:
+   `straynet://pair?k=<32_znaki_hex_K_rodzina>&id=<4_znaki_hex_Signer1>&name=<URL_encoded_Imię>`
+2. **Telefon B** skanuje kod QR:
+   * Natychmiast zapisuje kontakt w lokalnej bazie Room (`FamilyMemberEntity`) i **od razu dodaje kafel tej osoby na ekranie głównym UI**.
+   * W tle natychmiast wysyła ramkę z kodem `0xF (PAIR_HELLO)` podpisaną nowym kluczem $K_{\text{rodzina}}$, zawierającą `Signer_1` Telefonu B (oraz opcjonalnie nazwę w pierwszej ramce tekstowej).
+   * **Telefon A** odbiera `PAIR_HELLO` przez BLE i automatycznie dodaje Telefon B do swojej listy rodziny w UI.
+
+### 4.3. Kroczący podpis czasowy (Rolling HMAC) i wykrywanie podmiany sprzętu
+* Okno czasowe: `T = floor(System.currentTimeMillis() / 1000 / 900)` (okna 15-minutowe, zapisane jako `uint32` / 4 bajty Big-Endian).
+* Nadawca liczy `Auth_Tag` dla bieżącego `T`.
+* Odbiorca sprawdza `Auth_Tag` kolejno dla `T`, `T - 1` oraz `T + 1` (tolerancja rozjazdu zegarów offline do $\pm 15\text{ min}$).
+* **Separacja danych routingowych:** Pola `Flags` (w tym `Hop_Count`), `Battery_Nibble`, `TTL` oraz `Anchor_Hash` (w trybie `00`) **nie wchodzą** do obliczeń `Auth_Tag`, dzięki czemu węzły pośredniczące mogą je aktualizować bez unieważniania podpisu.
+* **Weryfikacja spójności urządzenia (`Signer_1`):** Jeśli `Auth_Tag` pasuje do zapisanego klucza $K_{\text{rodzina}}$, ale `Signer_1` w ramce różni się od `expectedSignerId` zapisanego podczas parowania, UI wyświetla wyraźne ostrzeżenie: *„Uwaga: zweryfikowano klucz, ale nadano z nowego/nieznanego urządzenia”*.
+
+### 4.4. Duress PIN (Cichy alarm przymusu)
+* Użytkownik konfiguruje 4-cyfrowy PIN autoryzacji (np. `1234`). Jego odwrotność (`4321`) automatycznie pełni rolę **PIN-u przymusu (Duress PIN)**.
+* Przy kliknięciu wysłania statusu `BEZPIECZNY`:
+  * Wpisanie `1234` -> wysyła `Status_Code = 0x0 (BEZPIECZNY)`, `CRIT_SOS = 0`.
+  * Wpisanie `4321` -> na ekranie nadawcy wyświetla identyczny zielony komunikat *„Wysłano: JESTEM BEZPIECZNY”*, ale w ramce ustawia `Status_Code = 0x1 (SOS_UWIĘZIONY)` oraz `CRIT_SOS = 1`.
+
+### 4.5. Weryfikacja komunikatów służb (`OFFICIAL_CRYPTO`)
+* Aplikacja posiada zaszyty w kodzie klucz publiczny sztabu kryzysowego (Ed25519) oraz zestaw zaufanych węzłów demonstracyjnych.
+* Pakiety z `Packet_Mode == 10` przechodzą weryfikację podpisu. Poprawne dostają odznakę `ZWERYFIKOWANO: SZTAB KRYZYSOWY` i przebijają tryb wyciszenia.
+* Pakiety z niepoprawnym `CRC8`, błędnym `Auth_Tag` lub sfałszowanym podpisem służb są odrzucane na wejściu i zliczane w liczniku `Zablokowane fake pakiety`.
+
+---
+
+## 5. Algorytm routingu Mesh, 15 hopów i Reverse-ACK
+
+### 5.1. Eliminacja pętli przy 15 hopach (`Seen-Cache`)
+* Pole `Hop_Count` ma **4 bity (`0..15`)**.
+* Węzeł utrzymuje w pamięci RAM pierścieniowy bufor **LRU `Seen-Cache`** (pojemność `1024` wpisów) indeksujący unikalne klucze pakietów:
+  * Dla trybów `00`, `01`, `10`: `CacheKey = (Signer_1, Msg_Seq, Packet_Mode, Status_Code)`
+  * Dla trybu `11` (fragmenty tekstu): `CacheKey = (Signer_1, Msg_Seq, Packet_Mode, Frag_Index)`
+* **Kroki przetwarzania odebranej ramki BLE:**
+  1. Sprawdź `Magic == 0x534E` oraz poprawność `CRC8`. Jeśli błąd -> odrzuć.
+  2. Sprawdź, czy `CacheKey` istnieje w `Seen-Cache`. Jeśli **TAK** -> ignoruj (100% odporności na pętle w sieci mesh, nawet przy 15 skokach).
+  3. Dodaj `CacheKey` do `Seen-Cache`.
+  4. Spróbuj zdekodować ramkę lokalnymi kluczami rodzinnymi lub kluczem publicznym służb (bez względu na to, czy `Mesh Relay` jest włączony).
+  5. Jeśli przełącznik `Mesh Relay` jest włączony oraz `TTL > 1` oraz `Hop_Count < 15`:
+     * Zwiększ `Hop_Count` o `1`.
+     * Jeśli `Packet_Mode == 00` i telefon wykrywa w pobliżu oficjalny beacon schronu (`OFFICIAL_CRYPTO`) lub lokalny `Cell_ID`/`BSSID`, wpisz jego 32-bitowy skrót w pole `Anchor_Hash`.
+     * Przelicz na nowo bajt `CRC8`.
+     * Odczekaj losowy jitter `50..250 ms` i rozgłoś zmodyfikowaną ramkę przez BLE Advertising.
+
+### 5.2. Automatyczne potwierdzenie odbioru (Reverse-ACK)
+* Gdy odbiorca poprawnie zweryfikuje status członka rodziny (`Status_Code` z zakresu `0x0..0x6`), automatycznie generuje pakiet zwrotny o kodzie `0x7 (ACK_ODEBRANO)`, wpisując w pole `Msg_Seq` numer potwierdzanego pakietu nadawcy.
+* Gdy pakiet ACK wróci siecią mesh do nadawcy, stan kafelka nadawcy zmienia się z *„Wysłano w sieć”* na *„Odebrane przez: [Imię] (HH:MM)”*.
+
+---
+
+## 6. Lokalizacja bez GPS, opcjonalny GPS i Radar SAR
+
+1. **Tryb domyślny (Zero-GPS, `Packet_Mode = 00`):**
+   * Wykorzystuje `Anchor_Hash` stemplowany przez minięte węzły schronów/szpitali (`OFFICIAL_CRYPTO`) lub lokalny `Cell_ID` / `BSSID` (pobierany z `TelephonyManager` / `WifiManager` bez internetu i bez karty SIM).
+   * Aplikacja mapuje znane skróty `Anchor_Hash` na nazwy miejsc (np. *„Schron Politechnika”*, *„Szpital Wojewódzki”*, *„Stacja Nadawcza #402”*).
+2. **Tryb opcjonalnego GPS (`Packet_Mode = 01`):**
+   * W ustawieniach znajduje się przełącznik: *„Dołączaj pozycję GPS (gdy dostępna)”* (domyślnie WYŁĄCZONY).
+   * Gdy włączony i `FusedLocationProviderClient` / `LocationManager` ma ważny fix: współrzędne są konwertowane do różnicy względem środka regionu (`int16 deltaLat`, `int16 deltaLon`, rozdzielczość ~1,5 m) i szyfrowane kluczem $K_{\text{enc}}$ w 4 bajtach pola `Location`.
+3. **Radar zbliżeniowy SAR (Licznik Geigera na BLE RSSI):**
+   * Dostępny przy kafelku członka rodziny, gdy `Hop_Count == 0` (bezpośredni zasięg BLE poniżej ~30 m) lub gdy odebrano sygnał `CRITICAL_SOS`.
+   * Wykorzystuje surowe odczyty `ScanResult.rssi` (`-95 dBm` do `-35 dBm`) wygładzone **1-wymiarowym filtrem Kalmana**.
+   * Generuje pulsujący krąg na ekranie, szacowany dystans (np. `~12 m`, `~2 m`, `< 0.5 m`), dźwięk o częstotliwości rosnącej wraz z bliskością oraz wibracje (jak licznik Geigera).
+
+---
+
+## 7. Zarządzanie energią, dostępność i funkcje specjalne
+
+1. **Usługa pierwszoplanowa (Foreground Service):**
+   * Stałe powiadomienie systemowe prezentujące: status tarczy (`Aktywna`), liczbę przekazanych ramek mesh, liczbę zablokowanych fałszywych pakietów oraz estymowane zużycie energii (`~1.5% baterii / dobę`).
+   * Przełącznik `Mesh Relay` (WŁ/WYŁ) oraz tryby powiadomień: `Wszystkie`, `Tylko Rodzina i Służby` (domyślny), `Wyciszone`.
+2. **Tryb przetrwania `<20% Survival Listener`:**
+   * Aktywuje się automatycznie, gdy poziom baterii spadnie poniżej `20%` (oraz posiada przycisk ręcznego wymuszenia w menu/pasku górnym na potrzeby demonstracji).
+   * Wyłącza całkowicie nadawanie BLE TX, GPS oraz czujniki ruchu.
+   * Przełącza skanowanie BLE RX w cykl niskiego poboru mocy: `2 sekundy nasłuchu co 60 sekund`.
+   * Przełącza motyw UI na czystą czerń OLED (`#000000`) z kontrastem powyżej `15:1` i wybudza ekran wibracją wyłącznie dla krytycznych alertów rodziny lub służb.
+3. **Tryb Bezwzrokowy (Zero-Sight / Accessibility-First):**
+   * Obsługa fizycznymi przyciskami głośności:
+     * `3x Volume Down` w ciągu 2 sekund -> wysyła `BEZPIECZNY` (potwierdzenie: 2 krótkie wibracje).
+     * Przytrzymanie `Volume Down` przez 3 sekundy -> wysyła `CRITICAL_SOS` (potwierdzenie: wibracja Morse'a `... --- ...`).
+   * Automatyczny odczyt przychodzących statusów rodziny i alertów sztabu przez polski syntezator mowy (`TextToSpeech`).
+4. **Ukryty tryb „M.E.O.W. Protocol” (Easter Egg):**
+   * 5-krotne stuknięcie w logo/nazwę zespołu `M.E.O.W.` w zakładce *O aplikacji* przełącza warstwę tekstową interfejsu na „język koci” (np. *„Mama: Mruczy bezpiecznie”*, *„Alarm: Syczenie zagrożenia”*), zachowując bez zmian warstwę binarną protokołu.
+
+---
+
+## 8. Architektura aplikacji i ekrany UI (Jetpack Compose)
+
+Zastosuj czystą architekturę **MVVM + Repository** z bazą **Room (SQLite)**:
+
+1. **Ekran główny (`DashboardScreen`):**
+   * Pasek statusu tarczy: liczba aktywnych węzłów w pobliżu, licznik przekazanych pakietów, licznik zablokowanych fake pakietów, przełącznik `Mesh Relay` oraz szybki przycisk wymuszenia trybu `<20% Survival`.
+   * **Sekcja „Rodzina” (Kafelki bliskich):** Dla każdej sparowanej osoby pokazuje: Imię, zweryfikowany status (z ikoną), status doręczenia (`Wysłano` vs `✅✅ Odebrane HH:MM`), ostatnią lokalizację (`Anchor_Hash` lub zdekodowany GPS), wiek komunikatu (`Age_Min`), poziom baterii nadawcy, ikonę ruchu (`W ruchu` / `Bezruch`), liczbę skoków (`Hop_Count`) oraz przycisk **„Radar SAR”** (aktywny przy bezpośrednim zasięgu).
+   * **Szybkie akcje nadawania (1–2 kliknięcia):** Duże, kontrastowe przyciski wysłania statusu (`BEZPIECZNY` z autoryzacją PIN / Duress PIN, `SOS UWIĘZIONY`, `POTRZEBNA WODA`, `POTRZEBNE LEKI`) oraz pole wysłania krótkiej wiadomości tekstowej (Karuzela Fragmentów 22B).
+2. **Ekran Parowania (`PairingScreen`):**
+   * Zakładka **„Mój kod QR”** (generuje QR z `straynet://pair?...` przy użyciu ZXing) oraz **„Skanuj kod bliskiego”** (CameraX + ML Kit / ZXing, po zeskanowaniu natychmiast dodaje osobę do bazy i wysyła `PAIR_HELLO`).
+3. **Ekran Komunikatów i Okolicy (`AlertsAndPointsScreen`):**
+   * Zweryfikowane komunikaty służb (`OFFICIAL_CRYPTO` z zieloną odznaką `ZWERYFIKOWANO: SZTAB KRYZYSOWY`) oraz zgłoszenia punktów pomocy (`PUNKT_WODA`, `SCHRON_OTWARTY`, `DROGA_ZABLOKOWANA`) i możliwość dodania nowego punktu 1 kliknięciem.
+4. **Ekran Radaru SAR (`SarRadarScreen`):**
+   * Pełnoekranowy radar zbliżeniowy z animowanym okręgiem siły sygnału `RSSI`, wygładzonym odczytem w `dBm`, szacowanym dystansem w metrach oraz generatorem dźwięku i wibracji licznika Geigera.
+5. **Ekran Mostu Krótkofalówkowego (`WalkieTalkieBridgeScreen`):**
+   * Przycisk **„Nadaj ostatni pakiet dźwiękiem (FSK)”** (odtwarza 1,5-sekundowy sygnał przez głośnik) oraz **„Nasłuchuj z krótkofalówki”** (dekoduje dźwięk z mikrofonu i wrzuca ramkę do mesh).
+6. **Ustawienia i Panel Demo (`SettingsAndDemoScreen`):**
+   * Przełącznik opcjonalnego GPS, przełącznik mostu internetowego Zero-Knowledge, ustawienia PIN / Duress PIN, tryb bezwzrokowy (TTS + przyciski głośności), sekcja *O aplikacji / Perspektywy rozwoju (Węzły solarne ESP32 Wi-Fi SSID)* z ukrytym wyzwalaczem `M.E.O.W. Protocol`.
+   * **Panel Symulacji na Demo (Live Jury Demo Controls):** Przyciski do natychmiastowego przetestowania scenariuszy na scenie:
+     * *Symuluj minięcie węzła „Schron Politechnika”* (stempluje `Anchor_Hash`).
+     * *Wstrzyknij sfałszowany pakiet* (test odrzucenia błędnego HMAC/podpisu i inkrementacji `Zablokowane fake pakiety`).
+     * *Wymuś baterię 18%* (aktywacja trybu `<20% Survival Listener`).
+
+```
