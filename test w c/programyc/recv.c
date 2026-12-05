@@ -66,7 +66,7 @@ int main(void) {
     rq.rparam = &status;
     rq.rlen = 1;
 
-    if (hci_send_req(sock, &rq, 1000) < 0 || status != 0) {
+    if (hci_send_req(sock, &rq, 50) < 0 || status != 0) {
         perror("Failed to set scan parameters");
         close(sock);
         return 1;
@@ -86,7 +86,7 @@ int main(void) {
     rq.rparam = &status;
     rq.rlen = 1;
 
-    if (hci_send_req(sock, &rq, 1000) < 0 || status != 0) {
+    if (hci_send_req(sock, &rq, 50) < 0 || status != 0) {
         perror("Failed to enable scanning");
         close(sock);
         return 1;
@@ -134,7 +134,7 @@ int main(void) {
 
     // 4. Clean up: Disable scanning on exit
     scan_cp.enable = 0x00;
-    hci_send_req(sock, &rq, 1000);
+    hci_send_req(sock, &rq, 50);
     close(sock);
     printf("\nScan stopped.\n");
     return 0;
