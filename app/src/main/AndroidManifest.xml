@@ -90,5 +90,14 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
 
+        <!-- zxing-android-embedded's own manifest declares CaptureActivity as
+             android:screenOrientation="fullSensor" by default, which is why the QR pairing
+             scanner used to flip to landscape depending on how the phone was held. Pairing is a
+             quick "hold phone up, scan" action that should always stay portrait. -->
+        <activity
+            android:name="com.journeyapps.barcodescanner.CaptureActivity"
+            android:screenOrientation="portrait"
+            tools:replace="android:screenOrientation" />
+
     </application>
 </manifest>

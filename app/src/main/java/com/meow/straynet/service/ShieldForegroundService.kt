@@ -50,10 +50,13 @@ class ShieldForegroundService : Service() {
     /** Applies the user's NotificationMode (spec section 7.1) before posting a critical-channel notification. */
     private suspend fun handleIncomingAlert(app: StrayNetApplication, event: IncomingAlertEvent) {
         val mode = app.settingsRepository.notificationMode.first()
+        // BUGFIX (spec 7.1: "CRIT_SOS przebija wyciszenie" — a critical SOS breaks through
+        // muting): SILENT used to block literally everything including a family member's SOS or
+        // a verified official alert, which defeats the entire point of that safety guarantee.
         val shouldNotify = when (mode) {
             NotificationMode.ALL -> true
             NotificationMode.FAMILY_AND_OFFICIAL -> event.kind != IncomingAlertKind.POINT_OR_HAZARD
-            NotificationMode.SILENT -> false
+            NotificationMode.SILENT -> event.kind == IncomingAlertKind.FAMILY_CRITICAL || event.kind == IncomingAlertKind.OFFICIAL
         }
         if (!shouldNotify) return
 
@@ -82,6 +85,10 @@ class ShieldForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
 
     override fun onDestroy() {
+        // BUGFIX ("nie da się wyłączyć działania aplikacji w tle"): cancelling serviceScope alone
+        // used to leave MeshController's BLE scan/advertise loops running forever in the
+        // Application-wide scope — this is what actually stops the mesh engine too.
+        (application as StrayNetApplication).meshController.stop()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -109,6 +116,13 @@ class ShieldForegroundService : Service() {
         fun start(context: Context) {
             val intent = Intent(context, ShieldForegroundService::class.java)
             context.startForegroundService(intent)
+        }
+
+        /** The actual "turn the Shield off" action (spec section 7.1's missing counterpart to
+         * [start]) — stops the foreground service, which in turn calls [MeshController.stop] from
+         * [onDestroy]. */
+        fun stop(context: Context) {
+            context.stopService(Intent(context, ShieldForegroundService::class.java))
         }
     }
 }

@@ -19,6 +19,7 @@ import com.meow.straynet.ui.navigation.StrayNetNavHost
 import com.meow.straynet.ui.theme.StrayNetTheme
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -80,8 +81,16 @@ class MainActivity : ComponentActivity() {
         } else {
             true
         }
-        if (hasBluetoothPermission) {
-            ShieldForegroundService.start(this)
+        if (!hasBluetoothPermission) return
+        // BUGFIX ("nie da się wyłączyć działania aplikacji w tle"): this used to start the
+        // service unconditionally on every onCreate/onResume, so turning the Shield off in
+        // Settings never actually stuck — the very next time the activity resumed, it came right
+        // back. Now it only auto-(re)starts if the user hasn't explicitly disabled it.
+        lifecycleScope.launch {
+            val app = application as StrayNetApplication
+            if (app.settingsRepository.shieldEnabled.first()) {
+                ShieldForegroundService.start(this@MainActivity)
+            }
         }
     }
 
@@ -138,6 +147,12 @@ class MainActivity : ComponentActivity() {
         val permissions = mutableListOf(
             Manifest.permission.RECORD_AUDIO,
             Manifest.permission.CAMERA,
+            // BUGFIX ("GPS nie działa wcale"): the optional GPS switch in Settings
+            // (spec 6.2) needs this regardless of SDK level — it was previously only ever
+            // requested implicitly as a side-effect of the pre-Android-12 BLE-scan branch
+            // below, so GpsLocationProvider.currentFix() always returned null on every device,
+            // opt-in toggle or not.
+            Manifest.permission.ACCESS_FINE_LOCATION,
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             permissions += Manifest.permission.BLUETOOTH_ADVERTISE

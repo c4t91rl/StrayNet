@@ -19,6 +19,11 @@ enum class NotificationMode { ALL, FAMILY_AND_OFFICIAL, SILENT }
  */
 class SettingsRepository(private val context: Context) {
 
+    // BUGFIX ("nie da się wyłączyć działania aplikacji w tle"): previously there was no way to
+    // actually turn the always-on Tarcza off — the foreground service had no stop() path and
+    // MainActivity re-started it on every onCreate/onResume no matter what. This persists the
+    // user's explicit choice so a disabled Shield stays disabled across restarts.
+    val shieldEnabled: Flow<Boolean> = read(KEY_SHIELD_ENABLED, default = true)
     val meshRelayEnabled: Flow<Boolean> = read(KEY_MESH_RELAY, default = true)
     val gpsOptIn: Flow<Boolean> = read(KEY_GPS_OPT_IN, default = false)
     val internetBridgeEnabled: Flow<Boolean> = read(KEY_INTERNET_BRIDGE, default = false)
@@ -31,6 +36,7 @@ class SettingsRepository(private val context: Context) {
             ?: NotificationMode.FAMILY_AND_OFFICIAL
     }
 
+    suspend fun setShieldEnabled(enabled: Boolean) = write(KEY_SHIELD_ENABLED, enabled)
     suspend fun setMeshRelayEnabled(enabled: Boolean) = write(KEY_MESH_RELAY, enabled)
     suspend fun setGpsOptIn(enabled: Boolean) = write(KEY_GPS_OPT_IN, enabled)
     suspend fun setInternetBridgeEnabled(enabled: Boolean) = write(KEY_INTERNET_BRIDGE, enabled)
@@ -50,6 +56,7 @@ class SettingsRepository(private val context: Context) {
     }
 
     companion object {
+        private val KEY_SHIELD_ENABLED = booleanPreferencesKey("shield_enabled")
         private val KEY_MESH_RELAY = booleanPreferencesKey("mesh_relay_enabled")
         private val KEY_GPS_OPT_IN = booleanPreferencesKey("gps_opt_in")
         private val KEY_INTERNET_BRIDGE = booleanPreferencesKey("internet_bridge_enabled")

@@ -8,8 +8,11 @@ import com.meow.straynet.StrayNetApplication
 import com.meow.straynet.data.db.MessageEntity
 import com.meow.straynet.data.db.PointOfInterestEntity
 import com.meow.straynet.protocol.StatusCode
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -25,22 +28,60 @@ class AlertsViewModel(private val app: StrayNetApplication) : ViewModel() {
     val points: StateFlow<List<PointOfInterestEntity>> = app.pointsRepository.observeActive()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    /** Decoded Karuzela Fragmentów 22B text messages (spec 2.2) — otherwise only a transient
+     * notification ever showed these, with no way to look back at message history in-app. */
+    val textMessages: StateFlow<List<MessageEntity>> = app.messageRepository.observeTextMessages()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    /** Anchor_Hash -> human place name (spec 6.1), reused to label points the same way family tiles do. */
+    val anchorNames: StateFlow<Map<Long, String>> = app.anchorRepository.observeAll()
+        .map { anchors -> anchors.associate { it.hash to it.displayName } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
+
     val meowProtocolUnlocked: StateFlow<Boolean> = app.settingsRepository.meowProtocolUnlocked
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
-    /** 1-click report: broadcasts the point to the mesh and shows it locally right away. */
+    private val _reportFeedback = MutableStateFlow<String?>(null)
+    val reportFeedback: StateFlow<String?> = _reportFeedback.asStateFlow()
+
+    /** This device's own Signer_1, loaded once — used so the UI only offers "Usuń" on points
+     * this device itself reported (spec doesn't say points are ever deletable by anyone else,
+     * and letting any phone wipe any other phone's hazard/SOS report off the whole mesh would be
+     * a real safety bug). Points reported by other people simply stay visible until their TTL
+     * expires on its own, exactly like a status nobody acked. */
+    private val _ownSigner1 = MutableStateFlow<Int?>(null)
+    val ownSigner1: StateFlow<Int?> = _ownSigner1.asStateFlow()
+
+    init {
+        viewModelScope.launch { _ownSigner1.value = app.deviceIdentityRepository.ensureDeviceIdentity().signer1 }
+    }
+
+    /** 1-click report: broadcasts the point to the mesh (publicly verifiable, unpaired-visible
+     * key — see PublicCitizenKey) and shows it locally right away. Centralized in
+     * MeshController.reportPoint so the local Room row and the broadcast frame share the exact
+     * same Msg_Seq, which [resolvePoint] later needs to correlate a retraction to this report. */
     fun reportPoint(statusCode: StatusCode) {
         viewModelScope.launch {
-            val identity = app.deviceIdentityRepository.ensureDeviceIdentity()
-            val anchorHash = app.meshController.currentAnchorHash()
-            app.pointsRepository.reportPoint(
-                statusCode = statusCode.nibble,
-                anchorHash = anchorHash,
-                label = statusCode.name,
-                reporterSigner1 = identity.signer1,
-                reportedAtEpochMillis = System.currentTimeMillis(),
-            )
-            app.meshController.sendStatus(statusCode = statusCode, critSos = false, isMoving = false, ttlMinutes = 180)
+            app.meshController.reportPoint(statusCode)
+            // Spec 3.2's TTL is in minutes: a reported point auto-expires and disappears from
+            // every phone's list on its own, exactly like it would if nobody kept relaying it.
+            _reportFeedback.value = "Zgłoszono: ${statusCode.name} (zniknie automatycznie po 3h, chyba że usuniesz je wcześniej)"
+        }
+    }
+
+    /** Removes a point/hazard from the list immediately (e.g. "already fixed"/"already resolved")
+     * — and broadcasts that removal so it disappears from *every* phone's list right away, not
+     * just locally (previously only each phone's own TTL expiry ever removed it elsewhere).
+     * Only works for points this device itself reported (see [ownSigner1]) — the UI already
+     * hides the button otherwise, this is the defense-in-depth check on the write path itself. */
+    fun resolvePoint(id: Long) {
+        viewModelScope.launch {
+            val own = _ownSigner1.value ?: app.deviceIdentityRepository.ensureDeviceIdentity().signer1
+            val point = app.pointsRepository.findById(id)
+            app.pointsRepository.resolve(id, own)
+            if (point != null && point.reporterSigner1 == own) {
+                app.meshController.retractPoint(StatusCode.fromNibble(point.statusCode), point.reporterMsgSeq)
+            }
         }
     }
 

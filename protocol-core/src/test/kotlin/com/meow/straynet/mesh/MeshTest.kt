@@ -154,6 +154,16 @@ class QrPairingUriTest {
         assertArrayEquals(kFamily, QrPairingUri.kFamilyBytes(payload))
         assertEquals(0xBEEF, QrPairingUri.signer1(payload))
         assertEquals("Mama Zosia", payload.displayName)
+        assertEquals(null, QrPairingUri.dmPublicKeyBytes(payload))
+    }
+
+    @Test
+    fun `round trip also carries the X25519 direct-message public key`() {
+        val kFamily = ByteArray(16) { (it * 7).toByte() }
+        val dmPublicKey = com.meow.straynet.crypto.X25519Util.generateKeyPair().publicKey
+        val uri = QrPairingUri.build(kFamily, signer1 = 0xBEEF, displayName = "Mama Zosia", dmPublicKey = dmPublicKey)
+        val payload = QrPairingUri.parse(uri)!!
+        assertArrayEquals(dmPublicKey, QrPairingUri.dmPublicKeyBytes(payload))
     }
 
     @Test

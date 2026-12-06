@@ -21,6 +21,8 @@ fun WalkieTalkieBridgeScreen() {
     val viewModel: WalkieTalkieViewModel = viewModel(factory = WalkieTalkieViewModel.factory(app))
     val state by viewModel.state.collectAsStateWithLifecycle()
     val lastResult by viewModel.lastResult.collectAsStateWithLifecycle()
+    val continuousRelayActive by viewModel.continuousRelayActive.collectAsStateWithLifecycle()
+    val continuousRelayCount by viewModel.continuousRelayCount.collectAsStateWithLifecycle()
 
     Column(
         modifier = Modifier.fillMaxSize().padding(24.dp),
@@ -41,9 +43,21 @@ fun WalkieTalkieBridgeScreen() {
             modifier = Modifier.padding(top = 12.dp),
         ) { Text("Nasłuchuj z krótkofalówki") }
 
+        // Item 13: dla stacjonarnego telefonu pełniącego rolę przekaźnika dalekiego zasięgu —
+        // nasłuchuje w pętli i wstrzykuje każdą poprawną ramkę do mesh, bez ręcznego powtarzania.
+        Button(
+            onClick = viewModel::toggleContinuousRelay,
+            enabled = state == BridgeState.IDLE || state == BridgeState.RELAYING,
+            modifier = Modifier.padding(top = 12.dp),
+        ) { Text(if (continuousRelayActive) "Zatrzymaj tryb ciągłego przekaźnika" else "Uruchom tryb ciągłego przekaźnika") }
+
         when (state) {
             BridgeState.PLAYING -> Text("Nadawanie…", modifier = Modifier.padding(top = 16.dp))
             BridgeState.LISTENING -> Text("Nasłuchiwanie…", modifier = Modifier.padding(top = 16.dp))
+            BridgeState.RELAYING -> Text(
+                "🔁 Tryb ciągłego przekaźnika aktywny — odebrano i przekazano: $continuousRelayCount",
+                modifier = Modifier.padding(top = 16.dp),
+            )
             BridgeState.IDLE -> Unit
         }
         lastResult?.let { Text(it, modifier = Modifier.padding(top = 16.dp)) }

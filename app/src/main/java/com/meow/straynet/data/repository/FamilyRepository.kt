@@ -10,15 +10,24 @@ class FamilyRepository(private val dao: FamilyMemberDao) {
     suspend fun findBySigner1(signer1: Int): FamilyMemberEntity? = dao.findBySigner1(signer1)
 
     /** Called right after a successful QR scan (spec 4.2): add the tile immediately. */
-    suspend fun addPairedMember(signer1: Int, displayName: String, pairedAtEpochMillis: Long) {
+    suspend fun addPairedMember(
+        signer1: Int,
+        displayName: String,
+        pairedAtEpochMillis: Long,
+        peerDmPublicKeyHex: String? = null,
+    ) {
         dao.upsert(
             FamilyMemberEntity(
                 signer1 = signer1,
                 displayName = displayName,
                 pairedAtEpochMillis = pairedAtEpochMillis,
+                peerDmPublicKeyHex = peerDmPublicKeyHex,
             )
         )
     }
+
+    /** Candidate contacts for a direct-message decrypt attempt (see MeshController). */
+    suspend fun allWithDmKey(): List<FamilyMemberEntity> = dao.findAllWithDmKey()
 
     suspend fun applyStatusUpdate(
         signer1: Int,
@@ -72,12 +81,20 @@ class FamilyRepository(private val dao: FamilyMemberDao) {
         }
     }
 
-    suspend fun markDelivered(signer1: Int, targetMsgSeq: Int, ackEpochMillis: Long) {
+    /**
+     * Marks that [signer1] has acknowledged our most recent broadcast status (spec 5.2). The
+     * caller (MeshController) is responsible for checking the ACK's Target_Msg_Seq against our
+     * *own* last-sent Msg_Seq first — this used to incorrectly compare it against the family
+     * member's own `lastMsgSeq` (which tracks messages *from* them, a completely different
+     * counter), so "✅✅ Odebrane" almost never actually lit up.
+     */
+    suspend fun markDelivered(signer1: Int, ackEpochMillis: Long) {
         val existing = dao.findBySigner1(signer1) ?: return
-        if (existing.lastMsgSeq == targetMsgSeq) {
-            dao.upsert(existing.copy(deliveredAckEpochMillis = ackEpochMillis))
-        }
+        dao.upsert(existing.copy(deliveredAckEpochMillis = ackEpochMillis))
     }
+
+    /** Called right before broadcasting a new status: nobody has acked *this* one yet. */
+    suspend fun resetDeliveryPending() = dao.clearAllDeliveryAcks()
 
     suspend fun remove(signer1: Int) = dao.delete(signer1)
 }

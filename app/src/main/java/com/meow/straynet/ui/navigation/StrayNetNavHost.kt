@@ -18,6 +18,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.meow.straynet.ui.alerts.AlertsAndPointsScreen
 import com.meow.straynet.ui.dashboard.DashboardScreen
+import com.meow.straynet.ui.messages.MessagesScreen
 import com.meow.straynet.ui.pairing.PairingScreen
 import com.meow.straynet.ui.radar.SarRadarScreen
 import com.meow.straynet.ui.settings.SettingsAndDemoScreen
@@ -35,6 +36,7 @@ fun StrayNetNavHost(navController: NavHostController = rememberNavController()) 
                 DashboardScreen(onOpenRadar = { signer1 -> navController.navigate(SarRadarRoute.routeFor(signer1)) })
             }
             composable(Screen.Pairing.route) { PairingScreen() }
+            composable(Screen.Messages.route) { MessagesScreen() }
             composable(Screen.Alerts.route) { AlertsAndPointsScreen() }
             composable(Screen.WalkieTalkie.route) { WalkieTalkieBridgeScreen() }
             composable(Screen.Settings.route) { SettingsAndDemoScreen() }

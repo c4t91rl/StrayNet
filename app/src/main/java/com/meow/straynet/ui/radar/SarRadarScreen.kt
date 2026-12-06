@@ -63,10 +63,17 @@ fun SarRadarScreen(signer1: Int) {
             }
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
-                    state.distanceMeters?.let { formatDistance(it) } ?: "Szukam sygnału…",
+                    state.distanceMeters?.let { formatDistance(it) }
+                        ?: if (state.signalLost) "📵 Sygnał utracony" else "Szukam sygnału…",
                     style = MaterialTheme.typography.displaySmall,
                 )
                 Text(state.rssiDbm?.let { "${it.toInt()} dBm" } ?: "")
+                if (state.signalLost) {
+                    Text(
+                        "Brak ramek od tej osoby od ponad 2 minut — oddaliła się poza zasięg BLE.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
             }
         }
     }

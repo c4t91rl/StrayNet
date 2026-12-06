@@ -14,8 +14,9 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         MessageEntity::class,
         PointOfInterestEntity::class,
         AnchorEntity::class,
+        SentTextMessageEntity::class,
     ],
-    version = 1,
+    version = 5,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -23,10 +24,15 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun messageDao(): MessageDao
     abstract fun pointOfInterestDao(): PointOfInterestDao
     abstract fun anchorDao(): AnchorDao
+    abstract fun sentTextMessageDao(): SentTextMessageDao
 
     companion object {
         fun build(context: Context): AppDatabase =
             Room.databaseBuilder(context.applicationContext, AppDatabase::class.java, "straynet.db")
+                // Pre-release demo project, no shipped installs to preserve: rather than hand-write
+                // a migration for the points_of_interest GPS/TTL columns added after v1, just rebuild
+                // the local (purely cached/derivable) database on a schema bump.
+                .fallbackToDestructiveMigration()
                 .addCallback(object : Callback() {
                     override fun onCreate(db: SupportSQLiteDatabase) {
                         super.onCreate(db)

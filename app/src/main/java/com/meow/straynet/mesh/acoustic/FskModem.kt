@@ -104,8 +104,20 @@ object FskModem {
             AudioTrack.MODE_STATIC,
             AudioManagerSessionId,
         )
-        track.write(pcm, 0, pcm.size)
-        track.play()
+        try {
+            track.write(pcm, 0, pcm.size)
+            track.play()
+            // BUGFIX: play() used to call track.play() and return immediately (fire-and-forget).
+            // The caller (WalkieTalkieViewModel) already runs this on Dispatchers.Default inside
+            // withContext, so blocking here for the real playback duration is safe and is the
+            // only way the walkie-talkie button's "Nadano sygnał FSK" confirmation actually means
+            // the full ~1.5s tone finished playing instead of being cut off/GC'd mid-burst.
+            val durationMs = (pcm.size.toDouble() / SAMPLE_RATE_HZ) * 1000.0
+            Thread.sleep(durationMs.toLong() + 250L)
+        } finally {
+            track.stop()
+            track.release()
+        }
     }
 
     private const val AudioManagerSessionId = android.media.AudioManager.AUDIO_SESSION_ID_GENERATE
@@ -137,10 +149,23 @@ object FskModem {
         val deadline = System.currentTimeMillis() + timeoutMillis
         try {
             while (System.currentTimeMillis() < deadline) {
-                val read = recorder.read(ringBuffer, 0, bitSamples)
-                if (read <= 0) continue
-                val magZero = zeroDetector.magnitude(ringBuffer, 0, read)
-                val magOne = oneDetector.magnitude(ringBuffer, 0, read)
+                // BUGFIX: AudioRecord.read() routinely returns fewer samples than requested,
+                // especially on the very first calls after startRecording() — treating a
+                // partial read as "one full bit slot" permanently shifted every later bit
+                // boundary by the shortfall, so demodulation failed from the first bit onward.
+                // Accumulate reads until the full bit-length window is filled (or we time out).
+                var filled = 0
+                while (filled < bitSamples && System.currentTimeMillis() < deadline) {
+                    val n = recorder.read(ringBuffer, filled, bitSamples - filled)
+                    if (n > 0) {
+                        filled += n
+                    } else if (n < 0) {
+                        break
+                    }
+                }
+                if (filled < bitSamples) break // timed out mid-bit; give up cleanly
+                val magZero = zeroDetector.magnitude(ringBuffer, 0, bitSamples)
+                val magOne = oneDetector.magnitude(ringBuffer, 0, bitSamples)
                 val bit = if (magOne > magZero) 1 else 0
 
                 if (!syncLocked) {

@@ -8,15 +8,21 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DirectionsRun
 import androidx.compose.material.icons.filled.LocalHospital
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.RadioButtonChecked
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -32,6 +38,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.meow.straynet.data.db.FamilyMemberEntity
+import com.meow.straynet.data.db.MessageEntity
+import com.meow.straynet.data.db.SentTextMessageEntity
 import com.meow.straynet.protocol.BatteryNibble
 import com.meow.straynet.protocol.StatusCode
 import com.meow.straynet.ui.rememberApp
@@ -48,18 +56,69 @@ fun DashboardScreen(onOpenRadar: (Int) -> Unit) {
     val feedback by viewModel.lastSafeSendFeedback.collectAsStateWithLifecycle()
     val survivalModeActive by viewModel.survivalModeActive.collectAsStateWithLifecycle()
     val anchorNames by viewModel.anchorNames.collectAsStateWithLifecycle()
+    val myAnchorHash by viewModel.myAnchorHash.collectAsStateWithLifecycle()
+    val myGpsFix by viewModel.myGpsFix.collectAsStateWithLifecycle()
     val meowProtocolUnlocked by viewModel.meowProtocolUnlocked.collectAsStateWithLifecycle()
+    val textSendFeedback by viewModel.lastTextSendFeedback.collectAsStateWithLifecycle()
+    val sentTextMessages by viewModel.sentTextMessages.collectAsStateWithLifecycle()
+    val directMessages by viewModel.directMessages.collectAsStateWithLifecycle()
+    val recentTextMessages by viewModel.recentTextMessages.collectAsStateWithLifecycle()
+    val dmCapableMembers by viewModel.dmCapableMembers.collectAsStateWithLifecycle()
+    val canSendMessages by viewModel.canSendMessages.collectAsStateWithLifecycle()
+    val bleAdvertiseError by viewModel.bleAdvertiseError.collectAsStateWithLifecycle()
 
     var showPinDialog by remember { mutableStateOf(false) }
     var messageText by remember { mutableStateOf("") }
+    // null = broadcast to the whole family; otherwise the Signer_1 of a "wyślij prywatnie" target.
+    var messageRecipient by remember { mutableStateOf<Int?>(null) }
+    var memberPendingDeletion by remember { mutableStateOf<FamilyMemberEntity?>(null) }
+    val messageByteLength = messageText.toByteArray(Charsets.UTF_8).size
+    val overLimit = messageByteLength > viewModel.maxMessageBytes
 
     LazyColumn(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (!viewModel.bleAdvertisingSupported) {
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text(
+                            "⚠️ Ten telefon nie ma nadajnika BLE Advertising",
+                            color = com.meow.straynet.ui.theme.WarningAmber,
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        Text(
+                            "Chipset Bluetooth tego urządzenia potrafi tylko odbierać/skanować, nie potrafi " +
+                                "nadawać. Ten telefon będzie widział statusy/wiadomości innych, ale jego " +
+                                "własne statusy, wiadomości i ACK-i nigdy nie dotrą do nikogo. To ograniczenie " +
+                                "sprzętowe, nie da się go naprawić w aplikacji.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            }
+        } else {
+            bleAdvertiseError?.let { error ->
+                item {
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp)) {
+                            Text(
+                                "⚠️ Problem z nadawaniem BLE",
+                                color = com.meow.straynet.ui.theme.WarningAmber,
+                                style = MaterialTheme.typography.titleSmall,
+                            )
+                            Text(error, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            }
+        }
         item {
             ShieldStatusBar(
                 nearbyNodes = meshStats.nearbyNodeCount,
                 relayed = meshStats.relayedPacketCount,
                 blocked = blockedCount,
                 relayEnabled = relayEnabled,
+                myLocationLabel = myGpsFix?.let { (lat, lon) -> "%.5f, %.5f (GPS)".format(lat, lon) }
+                    ?: myAnchorHash?.let { hash -> anchorNames[hash] ?: "Węzeł %08x".format(hash) },
                 onToggleRelay = viewModel::toggleMeshRelay,
                 onForceSurvival = viewModel::forceSurvivalMode,
             )
@@ -77,9 +136,20 @@ fun DashboardScreen(onOpenRadar: (Int) -> Unit) {
 
         item { Text("Szybkie akcje", style = androidx.compose.material3.MaterialTheme.typography.titleMedium) }
 
+        if (!canSendMessages) {
+            item {
+                Text(
+                    "Sparuj się z kimś w zakładce „Parowanie”, żeby móc wysyłać wiadomości — " +
+                        "bez tego nikt nie odbierze Twojego statusu.",
+                    color = com.meow.straynet.ui.theme.WarningAmber,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        }
+
         item {
             QuickActionsRow(
-                enabled = !survivalModeActive,
+                enabled = !survivalModeActive && canSendMessages,
                 onSafeClick = { showPinDialog = true },
                 onSosClick = { viewModel.sendQuickStatus(StatusCode.SOS_UWIEZIONY) },
                 onWaterClick = { viewModel.sendQuickStatus(StatusCode.POTRZEBNA_WODA_JEDZENIE) },
@@ -88,9 +158,54 @@ fun DashboardScreen(onOpenRadar: (Int) -> Unit) {
         }
 
         feedback?.let { message ->
-            item { Text(message, color = com.meow.straynet.ui.theme.SafeGreen) }
+            val isError = message.startsWith("Błędny") || message.startsWith("⚠")
+            item {
+                Text(
+                    message,
+                    color = if (isError) com.meow.straynet.ui.theme.AlertRed else com.meow.straynet.ui.theme.SafeGreen,
+                )
+            }
         }
 
+        item {
+            Text(
+                "Do kogo: wybierz „Cała rodzina” dla zwykłej (grupowej) wiadomości, albo jedną " +
+                    "osobę dla prywatnej wiadomości, którą tylko ona może odszyfrować.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        item {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                item {
+                    FilterChip(
+                        selected = messageRecipient == null,
+                        onClick = { messageRecipient = null },
+                        label = { Text("Cała rodzina (grupa)") },
+                    )
+                }
+                items(familyMembers, key = { it.signer1 }) { member ->
+                    val canDm = dmCapableMembers.any { it.signer1 == member.signer1 }
+                    FilterChip(
+                        selected = messageRecipient == member.signer1,
+                        onClick = { if (canDm) messageRecipient = member.signer1 },
+                        enabled = canDm,
+                        leadingIcon = { Icon(Icons.Filled.Lock, contentDescription = null) },
+                        label = { Text(member.displayName) },
+                    )
+                }
+            }
+        }
+        if (familyMembers.any { member -> dmCapableMembers.none { it.signer1 == member.signer1 } }) {
+            item {
+                Text(
+                    "🔒 oznacza prywatną wiadomość. Osoby bez tej ikony dostępnej do wyboru trzeba " +
+                        "ponownie sparować (nowy kod QR), żeby obsługiwały prywatne wiadomości.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
@@ -98,10 +213,73 @@ fun DashboardScreen(onOpenRadar: (Int) -> Unit) {
                     onValueChange = { messageText = it },
                     modifier = Modifier.weight(1f),
                     label = { Text("Krótka wiadomość (Karuzela 22B)") },
+                    isError = overLimit,
                 )
                 Spacer(Modifier.height(8.dp))
-                Button(onClick = { viewModel.sendShortText(messageText); messageText = "" }) {
+                Button(
+                    onClick = {
+                        viewModel.sendShortText(messageText, messageRecipient)
+                        messageText = ""
+                    },
+                    enabled = messageText.isNotBlank() && !overLimit && canSendMessages,
+                ) {
                     Text("Wyślij")
+                }
+            }
+        }
+        item {
+            // BUGFIX: sending a message over the 92-byte limit used to throw an uncaught
+            // exception from inside MeshController and crash the whole app. This counter makes
+            // the limit visible before that can happen, and the Send button above is disabled
+            // past it as a second line of defense.
+            Text(
+                "$messageByteLength/${viewModel.maxMessageBytes} B",
+                color = if (overLimit) com.meow.straynet.ui.theme.AlertRed else MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        textSendFeedback?.let { message ->
+            val isWarning = message.startsWith("⚠")
+            item {
+                Text(
+                    message,
+                    color = if (isWarning) com.meow.straynet.ui.theme.AlertRed else com.meow.straynet.ui.theme.SafeGreen,
+                )
+            }
+        }
+
+        if (sentTextMessages.isNotEmpty()) {
+            item { Text("Wysłane wiadomości", style = MaterialTheme.typography.titleSmall) }
+            items(sentTextMessages, key = { it.id }) { sent ->
+                val recipientName = sent.recipientSigner1?.let { signer ->
+                    familyMembers.find { it.signer1 == signer }?.displayName ?: "%04x".format(signer)
+                }
+                SentTextMessageRow(sent, recipientName)
+            }
+        }
+
+        if (directMessages.isNotEmpty()) {
+            item { Text("Wiadomości prywatne (odebrane)", style = MaterialTheme.typography.titleSmall) }
+            items(directMessages, key = { it.id }) { message ->
+                val senderName = familyMembers.find { it.signer1 == message.signer1 }?.displayName
+                    ?: "%04x".format(message.signer1)
+                DirectMessageRow(message, senderName)
+            }
+        }
+
+        // Spec extension: full history lives on the Alerts screen's "Wiadomości" section — this
+        // is just a quick "did anything new arrive" preview so the user doesn't have to switch
+        // tabs to notice a text came in.
+        if (recentTextMessages.isNotEmpty()) {
+            item { Text("Ostatnie wiadomości grupowe", style = MaterialTheme.typography.titleSmall) }
+            items(recentTextMessages, key = { it.id }) { message ->
+                val senderName = familyMembers.find { it.signer1 == message.signer1 }?.displayName
+                    ?: "%04x".format(message.signer1)
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text(message.textContent ?: "")
+                        Text("Od: $senderName", style = MaterialTheme.typography.bodySmall)
+                    }
                 }
             }
         }
@@ -109,8 +287,29 @@ fun DashboardScreen(onOpenRadar: (Int) -> Unit) {
         item { Text("Rodzina", style = androidx.compose.material3.MaterialTheme.typography.titleMedium) }
 
         items(familyMembers, key = { it.signer1 }) { member ->
-            FamilyTile(member = member, anchorNames = anchorNames, catModeOn = meowProtocolUnlocked, onOpenRadar = { onOpenRadar(member.signer1) })
+            FamilyTile(
+                member = member,
+                anchorNames = anchorNames,
+                catModeOn = meowProtocolUnlocked,
+                onOpenRadar = { onOpenRadar(member.signer1) },
+                onRemove = { memberPendingDeletion = member },
+            )
         }
+    }
+
+    memberPendingDeletion?.let { member ->
+        AlertDialog(
+            onDismissRequest = { memberPendingDeletion = null },
+            title = { Text("Usunąć z rodziny?") },
+            text = { Text("Usuniesz \"${member.displayName}\" z listy. Historia statusów tej osoby zostanie utracona.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.removeMember(member.signer1)
+                    memberPendingDeletion = null
+                }) { Text("Usuń", color = com.meow.straynet.ui.theme.AlertRed) }
+            },
+            dismissButton = { TextButton(onClick = { memberPendingDeletion = null }) { Text("Anuluj") } },
+        )
     }
 
     if (showPinDialog) {
@@ -127,6 +326,7 @@ private fun ShieldStatusBar(
     relayed: Int,
     blocked: Int,
     relayEnabled: Boolean,
+    myLocationLabel: String?,
     onToggleRelay: (Boolean) -> Unit,
     onForceSurvival: () -> Unit,
 ) {
@@ -134,6 +334,10 @@ private fun ShieldStatusBar(
         Column(Modifier.padding(16.dp)) {
             Text("Tarcza: Aktywna", style = androidx.compose.material3.MaterialTheme.typography.titleMedium)
             Text("Węzły w pobliżu: $nearbyNodes · Przekazane: $relayed · Zablokowane fake: $blocked")
+            // "Moja lokalizacja": this device's own last-known Anchor_Hash (spec 6.1), e.g. set by
+            // the Live Demo panel's "Symuluj minięcie węzła" button — previously tracked but
+            // never shown anywhere, so the demo button looked like it did nothing.
+            Text("Moja lokalizacja: ${myLocationLabel ?: "Nieznana (brak ostatniego węzła)"}")
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                 Text("Mesh Relay")
                 Spacer(Modifier.height(8.dp))
@@ -166,7 +370,13 @@ private fun QuickActionsRow(
 }
 
 @Composable
-private fun FamilyTile(member: FamilyMemberEntity, anchorNames: Map<Long, String>, catModeOn: Boolean, onOpenRadar: () -> Unit) {
+private fun FamilyTile(
+    member: FamilyMemberEntity,
+    anchorNames: Map<Long, String>,
+    catModeOn: Boolean,
+    onOpenRadar: () -> Unit,
+    onRemove: () -> Unit,
+) {
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp)) {
             Row(
@@ -175,8 +385,13 @@ private fun FamilyTile(member: FamilyMemberEntity, anchorNames: Map<Long, String
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(member.displayName, style = androidx.compose.material3.MaterialTheme.typography.titleSmall)
-                if (member.critSos) {
-                    Icon(Icons.Filled.LocalHospital, contentDescription = "SOS", tint = com.meow.straynet.ui.theme.AlertRed)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (member.critSos) {
+                        Icon(Icons.Filled.LocalHospital, contentDescription = "SOS", tint = com.meow.straynet.ui.theme.AlertRed)
+                    }
+                    IconButton(onClick = onRemove) {
+                        Icon(Icons.Filled.Delete, contentDescription = "Usuń z rodziny")
+                    }
                 }
             }
             val statusLabel = member.lastStatusCode?.let {
@@ -184,6 +399,9 @@ private fun FamilyTile(member: FamilyMemberEntity, anchorNames: Map<Long, String
             }
             Text("Status: ${statusLabel ?: "—"}")
             Text("Lokalizacja: ${locationLabel(member, anchorNames)}")
+            member.lastUpdatedEpochMillis?.let { updatedAt ->
+                Text("Wiek: ${ageMinutes(updatedAt)} min temu")
+            }
             if (!member.pairedExplicitly) {
                 // Spec 4.3: Auth_Tag matched our K_rodzina, but this Signer_1 never completed
                 // an explicit QR/PAIR_HELLO handshake — likely a swapped/new device on the key.
@@ -211,6 +429,50 @@ private fun FamilyTile(member: FamilyMemberEntity, anchorNames: Map<Long, String
         }
     }
 }
+
+@Composable
+private fun SentTextMessageRow(sent: SentTextMessageEntity, recipientName: String?) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp)) {
+            Text("„${sent.textContent}”", style = MaterialTheme.typography.bodyMedium)
+            Text(
+                if (recipientName != null) "🔒 Prywatnie do: $recipientName" else "Do: Cała rodzina (grupa)",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            val status = if (sent.deliveredAckEpochMillis != null) {
+                "✅ Odebrane przez %04x (%d min temu)".format(
+                    sent.ackedBySigner1 ?: 0, ageMinutes(sent.deliveredAckEpochMillis),
+                )
+            } else {
+                // No wire-format change needed/possible for this (22B frame has zero spare bits) —
+                // this is a purely local/on-device timestamp from Room, never sent over the air.
+                "📡 Wysłano %d min temu, oczekuje na potwierdzenie (ponawiane automatycznie)".format(
+                    ageMinutes(sent.sentAtEpochMillis),
+                )
+            }
+            Text(status, color = if (sent.deliveredAckEpochMillis != null) com.meow.straynet.ui.theme.SafeGreen else com.meow.straynet.ui.theme.WarningAmber)
+        }
+    }
+}
+
+@Composable
+private fun DirectMessageRow(message: MessageEntity, senderName: String) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp)) {
+            Text("🔒 „${message.textContent}”", style = MaterialTheme.typography.bodyMedium)
+            Text(
+                "Od: $senderName · %d min temu".format(ageMinutes(message.receivedAtEpochMillis)),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/** Spec 8.1: "Age_Min" — how many minutes old the member's last status update is. */
+private fun ageMinutes(epochMillis: Long): Long =
+    ((System.currentTimeMillis() - epochMillis) / 60_000L).coerceAtLeast(0)
 
 /** Spec 8.1: last-known location, either a named offline Anchor_Hash or decoded GPS coords. */
 private fun locationLabel(member: FamilyMemberEntity, anchorNames: Map<Long, String>): String {
