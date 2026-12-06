@@ -43,8 +43,19 @@ class BleAdvertiser(context: Context) {
     val lastAdvertiseError: StateFlow<String?> = _lastAdvertiseError.asStateFlow()
 
     /** False on chipsets whose Bluetooth radio simply cannot transmit BLE advertisements at all
-     * (common on some budget Android devices) — scanning/receiving still works fine on these. */
-    val isAdvertisingSupported: Boolean get() = advertiser != null
+     * (common on some budget Android devices) — scanning/receiving still works fine on these.
+     * BUGFIX: this is read eagerly the moment the Dashboard opens (DashboardViewModel's
+     * property initializer), so any unexpected exception here — e.g. some OEM Bluetooth stacks
+     * throwing out of getBluetoothLeAdvertiser() instead of just returning null — would crash the
+     * entire app on every single launch, making every feature look broken at once. Never let that
+     * happen; worst case this just falls back to reporting "not supported". */
+    val isAdvertisingSupported: Boolean
+        get() = try {
+            advertiser != null
+        } catch (e: Exception) {
+            Log.w("BleAdvertiser", "isAdvertisingSupported check failed", e)
+            false
+        }
 
     private val settings: AdvertiseSettings = AdvertiseSettings.Builder()
         .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)

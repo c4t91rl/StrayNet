@@ -44,7 +44,7 @@ class DashboardViewModel(private val app: StrayNetApplication) : ViewModel() {
     // transmit BLE advertisements at all (scanning/receiving still works fine on them) — this
     // used to fail completely silently. Surfaced here so the Dashboard can show a clear banner
     // instead of looking like an unexplained, random app bug on that one specific phone.
-    val bleAdvertisingSupported: Boolean = app.meshController.bleAdvertisingSupported
+    val bleAdvertisingSupported: Boolean = runCatching { app.meshController.bleAdvertisingSupported }.getOrDefault(true)
     val bleAdvertiseError: StateFlow<String?> = app.meshController.bleAdvertiseError
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 

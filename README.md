@@ -620,3 +620,21 @@ This exercises 100% of the binary protocol and cryptography in isolation on a pl
   only enables *readiness* — StrayNet intentionally ships no real relay server behind it (the
   competition spec never defined that server's protocol), so nothing being sent after enabling it
   is by design, not a bug.
+
+## Fixed: 2 of 3 phones showing zero nearby nodes and never sending/receiving anything, with no explanation anywhere
+
+- **Root cause identified**: `BleScanner.observeFrames()` and `BleAdvertiser.startRaw()` both
+  already caught `SecurityException` when `BLUETOOTH_SCAN`/`BLUETOOTH_ADVERTISE` are missing — but
+  only logged it (`Log.w`), with nothing anywhere telling the user why. The single most common way
+  for this to happen on a real device is simply tapping "Nie zezwalaj" on the permission dialog at
+  first launch (easy to do by accident), or just having Bluetooth switched off — both looked
+  identical to a real transport bug from the user's side ("węzły w pobliżu: 0" forever, nothing
+  ever arrives, nothing ever sends).
+- Added `BleReadiness` (`mesh/ble/BleReadiness.kt`): checks both "is Bluetooth actually on" and
+  "are all the Bluetooth/location runtime permissions actually granted", re-evaluated by the
+  Dashboard on every `ON_RESUME` (so coming back from system Settings after fixing it updates the
+  banner immediately, no restart needed).
+- Dashboard now shows a concrete, actionable banner instead of silence: "Bluetooth jest wyłączony"
+  with a one-tap "Włącz Bluetooth" button, or "Brak uprawnień: <lista>" with a one-tap "Otwórz
+  ustawienia uprawnień" button (Android will not re-show its own permission dialog once denied, so
+  the system App Info screen is the only remaining path to grant it).

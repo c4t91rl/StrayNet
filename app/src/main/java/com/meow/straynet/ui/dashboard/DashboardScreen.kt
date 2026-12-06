@@ -1,11 +1,16 @@
 package com.meow.straynet.ui.dashboard
 
+import android.bluetooth.BluetoothAdapter
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -28,15 +33,21 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.meow.straynet.mesh.ble.BleReadiness
 import com.meow.straynet.data.db.FamilyMemberEntity
 import com.meow.straynet.data.db.MessageEntity
 import com.meow.straynet.data.db.SentTextMessageEntity
@@ -67,6 +78,22 @@ fun DashboardScreen(onOpenRadar: (Int) -> Unit) {
     val canSendMessages by viewModel.canSendMessages.collectAsStateWithLifecycle()
     val bleAdvertiseError by viewModel.bleAdvertiseError.collectAsStateWithLifecycle()
 
+    // BUGFIX ("2 na 3 telefony nie widzą żadnych węzłów w pobliżu"): the most common real-device
+    // cause is Bluetooth being off or the user having denied the Bluetooth/location permission
+    // dialog on first launch — both failed completely silently before. Re-checked on every
+    // ON_RESUME so coming back from system Settings (after fixing it) updates this without
+    // needing to restart the app.
+    val context = LocalContext.current
+    var bleReadiness by remember { mutableStateOf(BleReadiness.check(context)) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) bleReadiness = BleReadiness.check(context)
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     var showPinDialog by remember { mutableStateOf(false) }
     var messageText by remember { mutableStateOf("") }
     // null = broadcast to the whole family; otherwise the Signer_1 of a "wyślij prywatnie" target.
@@ -76,6 +103,83 @@ fun DashboardScreen(onOpenRadar: (Int) -> Unit) {
     val overLimit = messageByteLength > viewModel.maxMessageBytes
 
     LazyColumn(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (!bleReadiness.bluetoothOn) {
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text(
+                            "⚠️ Bluetooth jest wyłączony",
+                            color = com.meow.straynet.ui.theme.AlertRed,
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        Text(
+                            "Bez włączonego Bluetootha ten telefon nie zobaczy żadnych węzłów w " +
+                                "pobliżu i nic nie wyśle. Włącz go i wróć do aplikacji.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Button(onClick = { context.startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)) }) {
+                            Text("Włącz Bluetooth")
+                        }
+                    }
+                }
+            }
+        } else if (bleReadiness.missingPermissions.isNotEmpty()) {
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text(
+                            "⚠️ Brak uprawnień: " + bleReadiness.missingPermissions.joinToString { BleReadiness.permissionLabel(it) },
+                            color = com.meow.straynet.ui.theme.AlertRed,
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        Text(
+                            "Bez tych uprawnień ten telefon nie może skanować ani nadawać w sieci mesh " +
+                                "— to zwykle wynika z odrzucenia pytania o uprawnienia przy pierwszym " +
+                                "uruchomieniu. Otwórz ustawienia aplikacji i włącz je ręcznie w sekcji " +
+                                "„Uprawnienia”.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Button(onClick = {
+                            context.startActivity(
+                                Intent(
+                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.fromParts("package", context.packageName, null),
+                                )
+                            )
+                        }) {
+                            Text("Otwórz ustawienia uprawnień")
+                        }
+                    }
+                }
+            }
+        } else if (bleReadiness.locationServicesRequired && !bleReadiness.locationServicesOn) {
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text(
+                            "⚠️ Lokalizacja systemowa jest wyłączona",
+                            color = com.meow.straynet.ui.theme.AlertRed,
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        Text(
+                            "Na tej wersji Androida (starszej niż 12) system w ogóle nie dostarcza " +
+                                "wyników skanowania Bluetooth LE, dopóki przełącznik Lokalizacji w " +
+                                "Ustawieniach systemowych jest wyłączony — nawet gdy aplikacja ma już " +
+                                "przyznane uprawnienie. To właśnie dlatego ten telefon nie widzi żadnych " +
+                                "węzłów w pobliżu, mimo że Bluetooth jest włączony. Sama aplikacja nie " +
+                                "odczytuje Twojej pozycji GPS przez to ustawienie (zgodnie z zasadą " +
+                                "Zero-GPS), to wyłącznie wymóg systemu do samego skanowania BLE.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Button(onClick = {
+                            context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                        }) {
+                            Text("Otwórz ustawienia lokalizacji")
+                        }
+                    }
+                }
+            }
+        }
         if (!viewModel.bleAdvertisingSupported) {
             item {
                 Card(modifier = Modifier.fillMaxWidth()) {
@@ -215,7 +319,7 @@ fun DashboardScreen(onOpenRadar: (Int) -> Unit) {
                     label = { Text("Krótka wiadomość (Karuzela 22B)") },
                     isError = overLimit,
                 )
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.width(8.dp))
                 Button(
                     onClick = {
                         viewModel.sendShortText(messageText, messageRecipient)
@@ -340,9 +444,9 @@ private fun ShieldStatusBar(
             Text("Moja lokalizacja: ${myLocationLabel ?: "Nieznana (brak ostatniego węzła)"}")
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                 Text("Mesh Relay")
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.width(8.dp))
                 Switch(checked = relayEnabled, onCheckedChange = onToggleRelay)
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.width(12.dp))
                 TextButton(onClick = onForceSurvival) { Text("Wymuś tryb <20%") }
             }
         }
